@@ -19,7 +19,7 @@ This is an agent-focused build of BlenderBridge. On top of the original live pre
 |---|---|
 | `BlenderBridge.rbxmx` | Roblox Studio plugin (v2.0-agent) |
 | `blender_bridge.zip` | Blender add-on / extension (v1.1.0) |
-| `skills/blender-roblox-bridge/SKILL.md` | Optional: instructions an AI agent loads to use the bridge |
+| `SKILL.md` | Optional: instructions an AI agent loads to use the bridge |
 
 ## Requirements
 
