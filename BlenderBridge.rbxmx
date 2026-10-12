@@ -1,0 +1,6517 @@
+<roblox xmlns:xmime="http://www.w3.org/2005/05/xmlmime" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:noNamespaceSchemaLocation="http://www.roblox.com/roblox.xsd" version="4">
+	<External>null</External>
+	<External>nil</External>
+	<Item class="Script" referent="RBX595EC497A9A34ABB92955BDB8193AEB5">
+		<Properties>
+			<ProtectedString name="Source"><![CDATA[local RunService = game:GetService("RunService")
+
+if RunService:IsRunning() then
+	return
+end
+
+local Root = script
+local Settings = require(Root.Settings)
+Settings.Init(plugin)
+
+require(Root.History).Init(plugin)
+
+local Bridge = require(Root.Bridge)
+local UI = require(Root.UI)
+local Agent = require(Root.Agent)
+local Info = require(Root.Info)
+
+Bridge.Init()
+-- Agent API at game.CoreGui.BlenderBridgeAgent (Call:Invoke("help"))
+Agent.Init()
+
+--[[ Toolbar ]]
+local Toolbar = plugin:CreateToolbar("BlenderBridge")
+local ToggleButton = Toolbar:CreateButton("BlenderBridge","BlenderBridge status (driven by agents through CoreGui.BlenderBridgeAgent)",Info.ICON)
+ToggleButton.ClickableWhenViewportHidden = true
+
+local Widget = UI.Build(plugin)
+ToggleButton:SetActive(Widget.Enabled)
+ToggleButton.Click:Connect(function()
+	Widget.Enabled = not Widget.Enabled
+end)
+Widget:GetPropertyChangedSignal("Enabled"):Connect(function()
+	ToggleButton:SetActive(Widget.Enabled)
+	UI.Refresh()
+end)
+
+local Alive = true
+task.spawn(function()
+	while Alive do
+		Bridge.Tick()
+		UI.Refresh()
+		Agent.Tick()
+		task.wait(1)
+	end
+end)
+
+plugin.Unloading:Connect(function()
+	Alive = false
+	Agent.Shutdown()
+	Bridge.Shutdown()
+end)
+]]></ProtectedString>
+			<bool name="Disabled">false</bool>
+			<Content name="LinkedSource"><null/></Content>
+			<token name="RunContext">0</token>
+			<string name="ScriptGuid">{8EC7E106-726A-49ED-BE86-1469399E1231}</string>
+			<BinaryString name="AttributesSerialize"/>
+			<SecurityCapabilities name="Capabilities">0</SecurityCapabilities>
+			<bool name="DefinesCapabilities">false</bool>
+			<string name="Name">BlenderBridge</string>
+			<int64 name="SourceAssetId">-1</int64>
+			<SharedString name="Tags">yuZpQdnvvUBOTYh1jqZ2cA==</SharedString>
+		</Properties>
+		<Item class="ModuleScript" referent="RBXA826489519A5475F8011FB00FC815B2A">
+			<Properties>
+				<Content name="LinkedSource"><null/></Content>
+				<ProtectedString name="Source"><![CDATA[local AssetIds = {}
+
+local Ids = { mesh = {},image = {} }
+
+-- Stored per creator
+local function Key(creator,content)
+	return creator .. "|" .. content
+end
+
+function AssetIds.Creator(c)
+	return `{c.CreatorType.Name}:{c.CreatorId}`
+end
+
+function AssetIds.Get(kind,creator,content)
+	return Ids[kind][Key(creator,content)]
+end
+
+function AssetIds.Set(kind,creator,content,id)
+	Ids[kind][Key(creator,content)] = id
+end
+
+function AssetIds.Seed(kind,entries)
+	for content,entry in (entries or {}) do
+		if type(entry) == "table" and type(entry[1]) == "string" and type(entry[2]) == "string" and string.match(entry[2],"^%d+$") then
+			Ids[kind][Key(entry[1],content)] = entry[2]
+		end
+	end
+end
+
+local Anims = {}
+
+function AssetIds.GetAnim(creator,action)
+	return Anims[Key(creator,action)]
+end
+
+function AssetIds.SetAnim(creator,action,id,contentKey)
+	Anims[Key(creator,action)] = { id = id,key = contentKey }
+end
+
+function AssetIds.SeedAnims(entries)
+	for action,entry in (entries or {}) do
+		if type(entry) == "table" and type(entry[1]) == "string" and type(entry[2]) == "string" and string.match(entry[2],"^%d+$") then
+			Anims[Key(entry[1],action)] = { id = entry[2],key = tostring(entry[3] or "") }
+		end
+	end
+end
+
+return AssetIds
+]]></ProtectedString>
+				<string name="ScriptGuid">{E4D930C2-16C3-424C-ACBE-F4FB602CD609}</string>
+				<BinaryString name="AttributesSerialize"/>
+				<SecurityCapabilities name="Capabilities">0</SecurityCapabilities>
+				<bool name="DefinesCapabilities">false</bool>
+				<string name="Name">AssetIds</string>
+				<int64 name="SourceAssetId">-1</int64>
+				<SharedString name="Tags">yuZpQdnvvUBOTYh1jqZ2cA==</SharedString>
+			</Properties>
+		</Item>
+		<Item class="ModuleScript" referent="RBX12107546459D4239BA5474A955F8526E">
+			<Properties>
+				<Content name="LinkedSource"><null/></Content>
+				<ProtectedString name="Source"><![CDATA[-- Who uploads: the signed-in Studio user or one of their groups (used by the agent API)
+local GroupService = game:GetService("GroupService")
+local Players = game:GetService("Players")
+local StudioService = game:GetService("StudioService")
+
+local Settings = require(script.Parent.Settings)
+
+local Account = {}
+
+Account.userId = 0
+Account.username = ""
+Account.groups = {}
+Account.loaded = false
+Account.error = nil
+
+local Loading = false
+
+-- Yields. Safe to call repeatedly; pass force to reload groups.
+function Account.Load(force)
+	if Account.loaded and not force then
+		return Account
+	end
+	while Loading do
+		task.wait(0.1)
+	end
+	if Account.loaded and not force then
+		return Account
+	end
+	Loading = true
+	Account.error = nil
+	local ok,uid = pcall(function()
+		return StudioService:GetUserId()
+	end)
+	Account.userId = if ok and type(uid) == "number" then uid else 0
+	if Account.userId > 0 then
+		local okName,name = pcall(function()
+			return Players:GetNameFromUserIdAsync(Account.userId)
+		end)
+		Account.username = if okName then name else `User {Account.userId}`
+		local okGroups,list = pcall(function()
+			return GroupService:GetGroupsAsync(Account.userId)
+		end)
+		if okGroups and type(list) == "table" then
+			table.sort(list,function(a,b)
+				local sa,sb = a.Rank + (if a.IsPrimary then 256 else 0),b.Rank + (if b.IsPrimary then 256 else 0)
+				return if sa == sb then a.Name < b.Name else sa > sb
+			end)
+			Account.groups = list
+		else
+			Account.groups = {}
+			Account.error = "Groups couldn't be loaded; personal uploads still work."
+		end
+	else
+		Account.error = "Not signed in to Studio"
+	end
+	Account.loaded = true
+	Loading = false
+	return Account
+end
+
+function Account.Group(id)
+	for _,g in Account.groups do
+		if g.Id == id then
+			return g
+		end
+	end
+	return nil
+end
+
+local function UserCreator()
+	return { CreatorId = Account.userId,CreatorType = Enum.AssetCreatorType.User,Label = Account.username }
+end
+
+local function GroupCreator(id)
+	local g = Account.Group(id)
+	if not g then
+		return nil,`You aren't in group {id} (or groups failed to load)`
+	end
+	return { CreatorId = g.Id,CreatorType = Enum.AssetCreatorType.Group,Label = g.Name },nil
+end
+
+-- spec: nil (plugin's saved choice), "user", "group" (saved group), a group id number, or { type = "User"|"Group", id = n }
+function Account.Creator(spec)
+	Account.Load()
+	if Account.userId <= 0 then
+		return nil,Account.error or "Not signed in to Studio"
+	end
+	if spec == nil then
+		if Settings.Get("uploadToGroup") and Settings.Get("uploadGroupId") ~= 0 then
+			return GroupCreator(Settings.Get("uploadGroupId"))
+		end
+		return UserCreator(),nil
+	end
+	if type(spec) == "number" then
+		return GroupCreator(spec)
+	end
+	if type(spec) == "string" then
+		local s = string.lower(spec)
+		if s == "user" or s == "me" then
+			return UserCreator(),nil
+		elseif s == "group" then
+			local id = Settings.Get("uploadGroupId")
+			if id == 0 and Account.groups[1] then
+				id = Account.groups[1].Id
+			end
+			return GroupCreator(id)
+		elseif tonumber(spec) then
+			return GroupCreator(tonumber(spec))
+		end
+		return nil,`Unknown creator "{spec}" (use "user", "group", a group id or \{type,id\})`
+	end
+	if type(spec) == "table" then
+		local kind = string.lower(tostring(spec.type or spec.Type or "user"))
+		if kind == "group" then
+			return GroupCreator(tonumber(spec.id or spec.Id))
+		end
+		return UserCreator(),nil
+	end
+	return nil,"Bad creator"
+end
+
+function Account.Describe()
+	local groups = {}
+	for _,g in Account.groups do
+		table.insert(groups,{ id = g.Id,name = g.Name,role = g.Role,rank = g.Rank,primary = g.IsPrimary == true })
+	end
+	return {
+		userId = Account.userId,
+		username = Account.username,
+		groups = groups,
+		error = Account.error,
+		default = if Settings.Get("uploadToGroup") then { type = "Group",id = Settings.Get("uploadGroupId") } else { type = "User",id = Account.userId },
+	}
+end
+
+return Account
+]]></ProtectedString>
+				<string name="ScriptGuid">{214A34F8-5544-41F3-9A62-43482ADB334E}</string>
+				<BinaryString name="AttributesSerialize"/>
+				<SecurityCapabilities name="Capabilities">0</SecurityCapabilities>
+				<bool name="DefinesCapabilities">false</bool>
+				<string name="Name">Account</string>
+				<int64 name="SourceAssetId">-1</int64>
+				<SharedString name="Tags">yuZpQdnvvUBOTYh1jqZ2cA==</SharedString>
+			</Properties>
+		</Item>
+		<Item class="ModuleScript" referent="RBX2B768C2EAA77469798F63D0B7A817B84">
+			<Properties>
+				<Content name="LinkedSource"><null/></Content>
+				<ProtectedString name="Source"><![CDATA[-- Agent API: lets other plugins and AI agents (e.g. the Roblox Studio MCP's execute_luau) drive BlenderBridge.
+--
+--   local api = game:GetService("CoreGui"):WaitForChild("BlenderBridgeAgent")
+--   print(api.Call:Invoke("help"))
+--   local res = game:GetService("HttpService"):JSONDecode(api.Call:Invoke("status"))
+--
+-- Call:Invoke(command, args?) always returns a JSON string: { ok = true, ... } or { ok = false, error = "..." }.
+-- args may be a table or a JSON string. Commands that wait cap their wait at MAX_WAIT seconds; long uploads
+-- run as background jobs you poll with "job".
+-- The folder's attributes mirror the live state (State, File, Settled, Busy, Uploading, Objects, Job...) for cheap polling.
+local CoreGui = game:GetService("CoreGui")
+local HttpService = game:GetService("HttpService")
+
+local Account = require(script.Parent.Account)
+local Bridge = require(script.Parent.Bridge)
+local Camera = require(script.Parent.Camera)
+local Connection = require(script.Parent.Connection)
+local History = require(script.Parent.History)
+local Info = require(script.Parent.Info)
+local Instances = require(script.Parent.Instances)
+local Rigs = require(script.Parent.Rigs)
+local Scene = require(script.Parent.Scene)
+local Settings = require(script.Parent.Settings)
+local Store = require(script.Parent.Store)
+local Upload = require(script.Parent.Upload)
+
+local Agent = {}
+
+local FOLDER_NAME = "BlenderBridgeAgent"
+local API_VERSION = 1
+local MAX_WAIT = 120
+local DEFAULT_QUIET = 1.5
+
+local Folder = nil
+local Jobs = {}
+local JobOrder = {}
+local NextJob = 0
+local CurrentJob = nil
+-- Work that must run on the plugin's own thread (asset uploads need the plugin's permissions, not the caller's)
+local WorkQueue = {}
+
+--[[ Helpers ]]
+local function Count(t)
+	local n = 0
+	for _ in t do
+		n += 1
+	end
+	return n
+end
+
+-- Makes any value JSON-safe (arrays stay arrays, everything else gets string keys)
+local function Plain(v,depth)
+	depth = depth or 0
+	local kind = typeof(v)
+	if kind == "nil" or kind == "boolean" or kind == "string" then
+		return v
+	elseif kind == "number" then
+		return if v ~= v or v == math.huge or v == -math.huge then tostring(v) else v
+	elseif kind == "Vector3" then
+		return { math.round(v.X * 1000) / 1000,math.round(v.Y * 1000) / 1000,math.round(v.Z * 1000) / 1000 }
+	elseif kind == "Instance" then
+		return v:GetFullName()
+	elseif kind == "table" then
+		if depth > 12 then
+			return "<deep>"
+		end
+		local n = #v
+		local isArray = n > 0 or next(v) == nil
+		if isArray then
+			for k in v do
+				if type(k) ~= "number" or k < 1 or k > n or k % 1 ~= 0 then
+					isArray = false
+					break
+				end
+			end
+		end
+		local out = {}
+		if isArray then
+			for i = 1,n do
+				out[i] = Plain(v[i],depth + 1)
+			end
+		else
+			for k,val in v do
+				if type(val) ~= "function" then
+					out[tostring(k)] = Plain(val,depth + 1)
+				end
+			end
+		end
+		return out
+	end
+	return tostring(v)
+end
+
+local function Encode(t)
+	local ok,res = pcall(HttpService.JSONEncode,HttpService,Plain(t))
+	if ok then
+		return res
+	end
+	return HttpService:JSONEncode({ ok = false,error = "Couldn't encode the result: " .. tostring(res) })
+end
+
+local function Clamp(seconds,default)
+	local n = tonumber(seconds)
+	if n == nil then
+		n = default
+	end
+	return math.clamp(n,0,MAX_WAIT)
+end
+
+local function AnimName(key)
+	local a = Store.Anim[key]
+	return if a and a.header then a.header.name else nil
+end
+
+local function AnimNames(d)
+	local out = {}
+	if d and d.rig and d.rig.an then
+		for _,key in d.rig.an do
+			table.insert(out,AnimName(key) or key)
+		end
+	end
+	return out
+end
+
+local function Connected()
+	return Connection.State == "Connected" and Bridge.Blender.version ~= nil
+end
+
+-- Everything Blender sent has been built and nothing new arrived for `quiet` seconds.
+-- `since` (os.clock) makes a waiter watch for at least `quiet` seconds itself, so a change made in Blender just
+-- before the call can't be missed.
+local function SyncState(quiet,since)
+	quiet = quiet or DEFAULT_QUIET
+	local unbuilt = 0
+	for id in Scene.Desired do
+		if not Scene.Items[id] then
+			unbuilt += 1
+		end
+	end
+	local idle = os.clock() - math.max(Bridge.ContentAt,since or 0)
+	local s = {
+		connected = Connected(),
+		busy = Bridge.Busy,
+		queued = Bridge.Queued(),
+		pending = Count(Scene.Pending),
+		outstanding = Bridge.Outstanding(),
+		syncing = Bridge.IsSyncing(),
+		unbuilt = unbuilt,
+		idleSeconds = math.round(idle * 10) / 10,
+	}
+	s.settled = s.connected and not s.busy and s.queued == 0 and s.pending == 0 and s.outstanding == 0
+		and not s.syncing and idle >= quiet
+	return s
+end
+
+local function FindItemId(ref)
+	if ref == nil then
+		return nil
+	end
+	ref = tostring(ref)
+	if Scene.Desired[ref] then
+		return ref
+	end
+	local lower = string.lower(ref)
+	for id,d in Scene.Desired do
+		if d.n == ref then
+			return id
+		end
+	end
+	for id,d in Scene.Desired do
+		if string.lower(d.n or "") == lower then
+			return id
+		end
+	end
+	return nil
+end
+
+local function GroupInfo(g)
+	return {
+		key = g.asset,
+		name = g.assetName,
+		display = g.display,
+		objects = g.names,
+		ids = g.ids,
+		count = #g.ids,
+		parts = #g.rep.parts,
+		assetId = g.assetId,
+		animations = (function()
+			local out = {}
+			for _,k in g.anims or {} do
+				table.insert(out,AnimName(k) or k)
+			end
+			return out
+		end)(),
+	}
+end
+
+local function Matches(g,wanted)
+	if wanted[g.asset] or wanted[g.assetName] or wanted[g.display] then
+		return true
+	end
+	if g.assetId and wanted[g.assetId] then
+		return true
+	end
+	for i,id in g.ids do
+		if wanted[id] or wanted[g.names[i]] then
+			return true
+		end
+	end
+	return false
+end
+
+local function Lookup(map,g)
+	if type(map) ~= "table" then
+		return nil
+	end
+	local v = map[g.asset] or map[g.assetName] or map[g.display]
+	if v == nil then
+		for i,id in g.ids do
+			v = map[id] or map[g.names[i]]
+			if v ~= nil then
+				break
+			end
+		end
+	end
+	return v
+end
+
+local function WaitFor(timeout,check)
+	local started = os.clock()
+	while true do
+		local done,value = check()
+		if done then
+			return true,value
+		end
+		if os.clock() - started >= timeout then
+			return false,value
+		end
+		task.wait(0.1)
+	end
+end
+
+local function JobView(job,full)
+	local items = {}
+	for _,it in job.items do
+		table.insert(items,{
+			name = it.name,
+			key = it.key,
+			objects = it.objects,
+			state = it.state,
+			text = it.text,
+			progress = math.round((it.progress or 0) * 100) / 100,
+			assetId = it.assetId,
+			version = it.version,
+			replaced = it.replaced,
+			targetAssetId = it.targetAssetId,
+			placed = it.placed,
+			meshes = if full then it.meshes else nil,
+			images = if full then it.images else nil,
+			animations = if full then it.animations else nil,
+		})
+	end
+	return {
+		id = job.id,
+		state = job.state,
+		creator = job.creator,
+		replace = job.replace,
+		textures = job.textures,
+		started = job.started,
+		finished = job.finished,
+		seconds = math.round(((job.finishedClock or os.clock()) - job.startedClock) * 10) / 10,
+		succeeded = job.okCount,
+		failed = job.failCount,
+		progressText = job.progressText,
+		items = items,
+		outputFolder = `Workspace.{Upload.OUTPUT_NAME}`,
+	}
+end
+
+--[[ Commands ]]
+local Commands = {}
+local Docs = {}
+
+local function Command(name,doc,fn)
+	Commands[string.lower(name)] = fn
+	table.insert(Docs,{ name = name,doc = doc })
+end
+
+Command("help","List every command and its arguments.",function()
+	return {
+		apiVersion = API_VERSION,
+		plugin = `{Info.NAME} {Info.VERSION}`,
+		usage = 'HttpService:JSONDecode(game:GetService("CoreGui").BlenderBridgeAgent.Call:Invoke(command, args))',
+		commands = Docs,
+	}
+end)
+
+Command("status","Connection, Blender info, preview/sync state, upload state, settings and the last log lines. args: { quiet = seconds of no traffic that counts as settled (1.5), log = lines (10) }",function(args)
+	local n,tris = Scene.Count()
+	local logN = math.clamp(tonumber(args.log) or 10,0,60)
+	local lines = {}
+	for i = math.max(1,#Bridge.Lines - logN + 1),#Bridge.Lines do
+		table.insert(lines,Bridge.Lines[i])
+	end
+	local t = Connection.Target
+	local remote = table.clone(Bridge.RemoteStats)
+	remote.t = nil
+	return {
+		plugin = `{Info.NAME} {Info.VERSION}`,
+		apiVersion = API_VERSION,
+		connection = {
+			state = Connection.State,
+			detail = Connection.Detail,
+			latencyMs = if Connection.Latency then math.round(Connection.Latency) else nil,
+			target = if t then { port = t.port,instance = t.instance,file = t.file,path = t.path } else nil,
+		},
+		blender = if Bridge.Blender.version then {
+			version = Bridge.Blender.version,
+			file = Bridge.Blender.file,
+			path = Bridge.Blender.path,
+			instance = Bridge.Blender.instance,
+			port = Bridge.Blender.port,
+			zstd = Bridge.Blender.zstd,
+		} else nil,
+		blenderStats = remote,
+		sync = SyncState(tonumber(args.quiet)),
+		preview = {
+			root = "Workspace.BlenderBridge",
+			objects = n,
+			tris = tris,
+			cache = Store.Stats(),
+		},
+		upload = {
+			busy = Upload.Busy,
+			job = if CurrentJob then CurrentJob.id else nil,
+			outputFolder = `Workspace.{Upload.OUTPUT_NAME}`,
+		},
+		settings = Settings.Values,
+		log = lines,
+	}
+end)
+
+Command("instances","Scan for Blender windows running the add-on. Returns [{ port, instance, file, path, version, objects, clients }].",function()
+	Instances.Scan()
+	return { instances = Instances.List,error = Instances.LastError }
+end)
+
+Command("connect","Connect to a Blender window and (by default) wait until its scene has synced. args: { instance?, port?, file?, path?, wait = true, timeout = 45, quiet = 1.5 }. With no selector it reuses the last window, or the only one open.",function(args)
+	Instances.Scan()
+	local list = Instances.List
+	if #list == 0 then
+		error(Instances.LastError and `Studio blocked the scan: {Instances.LastError}` or "No Blender windows found. Open Blender with the BlenderBridge add-on enabled (server started).",0)
+	end
+	local pick
+	for _,info in list do
+		if (args.instance and info.instance == tostring(args.instance))
+			or (args.port and info.port == tonumber(args.port))
+			or (args.path and info.path == tostring(args.path))
+			or (args.file and string.lower(info.file) == string.lower(tostring(args.file))) then
+			pick = info
+			break
+		end
+	end
+	if not pick and (args.instance or args.port or args.path or args.file) then
+		error("No Blender window matches. Open windows: " .. HttpService:JSONEncode(list),0)
+	end
+	if not pick then
+		local last = Settings.Get("lastInstance")
+		for _,info in list do
+			if info.instance == last then
+				pick = info
+			end
+		end
+		if not pick and #list == 1 then
+			pick = list[1]
+		end
+		if not pick then
+			error("Several Blender windows are open; pass instance, port, file or path. Open windows: " .. HttpService:JSONEncode(list),0)
+		end
+	end
+	if Bridge.Uploading and not Instances.IsCurrent(pick) then
+		error("An upload is running; wait for it before switching Blender windows",0)
+	end
+	Instances.ConnectTo(pick)
+	if args.wait == false then
+		return { connecting = pick }
+	end
+	local timeout = Clamp(args.timeout,45)
+	local started = os.clock()
+	local okConn = WaitFor(timeout,Connected)
+	if not okConn then
+		error(`Couldn't connect: {Connection.State} {Connection.Detail}`,0)
+	end
+	local since = os.clock()
+	local quiet = tonumber(args.quiet) or DEFAULT_QUIET
+	local settled,state = WaitFor(math.max(0,timeout - (os.clock() - started)),function()
+		local s = SyncState(quiet,since)
+		return s.settled,s
+	end)
+	return { connected = pick,settled = settled,sync = state }
+end)
+
+Command("disconnect","Disconnect from Blender (the preview is cleared).",function()
+	Connection.Disconnect()
+	return { state = Connection.State }
+end)
+
+Command("waitSynced","Wait until everything Blender sent is built in Studio. Call after changing the Blender scene. args: { timeout = 30, quiet = 1.5 }. Returns settled=false on timeout instead of failing.",function(args)
+	if not Connected() then
+		error(`Not connected to Blender ({Connection.State} {Connection.Detail}). Call connect first.`,0)
+	end
+	local quiet = tonumber(args.quiet) or DEFAULT_QUIET
+	local since = os.clock()
+	local settled,state = WaitFor(Clamp(args.timeout,30),function()
+		local s = SyncState(quiet,since)
+		return s.settled,s
+	end)
+	return { settled = settled,sync = state }
+end)
+
+Command("resync","Ask Blender to resend the whole scene, then wait for it to settle. args: { wait = true, timeout = 30 }",function(args)
+	if not Connected() then
+		error("Not connected to Blender",0)
+	end
+	Bridge.Resync()
+	local since = os.clock()
+	if args.wait == false then
+		return {}
+	end
+	local settled,state = WaitFor(Clamp(args.timeout,30),function()
+		local s = SyncState(tonumber(args.quiet),since)
+		return s.settled,s
+	end)
+	return { settled = settled,sync = state }
+end)
+
+Command("clear","Clear the live preview and ask Blender for a fresh copy.",function()
+	Bridge.Clear()
+	return {}
+end)
+
+Command("objects","Blender objects in the live preview. args: { filter = name substring, limit = 200 }. assetId is the Roblox model id saved on the object (from an earlier upload).",function(args)
+	local filter = args.filter and string.lower(tostring(args.filter)) or nil
+	local limit = math.clamp(tonumber(args.limit) or 200,1,2000)
+	local ids = {}
+	for id,d in Scene.Desired do
+		if not filter or string.find(string.lower(d.n or ""),filter,1,true) then
+			table.insert(ids,id)
+		end
+	end
+	table.sort(ids,function(a,b)
+		local na,nb = Scene.Desired[a].n or "",Scene.Desired[b].n or ""
+		return if na == nb then a < b else na < nb
+	end)
+	local out = {}
+	for i = 1,math.min(#ids,limit) do
+		local id = ids[i]
+		local d = Scene.Desired[id]
+		local item = Scene.Items[id]
+		local tris = 0
+		if item then
+			for _,key in item.partMesh or {} do
+				local m = Store.Mesh[key]
+				tris += if m then m.tris or 0 else 0
+			end
+		end
+		table.insert(out,{
+			id = id,
+			name = d.n,
+			collection = d.c,
+			asset = d.a,
+			assetId = d.m,
+			built = item ~= nil,
+			pending = Scene.Pending[id] ~= nil,
+			greybox = d.gb ~= nil,
+			rigged = d.rig ~= nil,
+			animations = AnimNames(d),
+			playing = if Rigs.IsPlaying(id) then AnimName(Rigs.IsPlaying(id)) else nil,
+			parts = if item then #item.parts else 0,
+			tris = tris,
+			position = d.p,
+			instance = if item and item.model then item.model:GetFullName() elseif item and item.parts[1] then item.parts[1]:GetFullName() else nil,
+		})
+	end
+	return { total = #ids,objects = out }
+end)
+
+Command("groups","What an upload would publish: one Roblox model per unique Blender mesh (instances share one). assetId = existing model that replace=true will version with CreateAssetVersionAsync.",function()
+	local out = {}
+	for _,g in Upload.Groups() do
+		table.insert(out,GroupInfo(g))
+	end
+	local boxes = {}
+	for _,item in Upload.Greyboxes() do
+		table.insert(boxes,Scene.Desired[item.id].n)
+	end
+	return { groups = out,greyboxes = boxes,sync = SyncState() }
+end)
+
+Command("account","The signed-in Studio user and their groups (upload creators). args: { refresh = false }",function(args)
+	Account.Load(args.refresh == true)
+	return Account.Describe()
+end)
+
+Command("upload",[[Publish preview objects as Roblox model assets in the background; returns a jobId to poll with "job".
+args: {
+  only = { names },        -- Blender object names, group names/keys, object ids or existing asset ids (default: every group)
+  creator = "user" | "group" | groupId | { type = "Group", id = n },   -- default: the plugin's saved choice, else you
+  replace = true,          -- groups that already have an assetId get a NEW VERSION of that asset (CreateAssetVersionAsync)
+  assetIds = { [name] = "123" },   -- force replace onto these existing model ids
+  textures = true,         -- upload texture maps as SurfaceAppearances
+  description = "..." | { [name] = "..." },
+  wait = seconds           -- optionally block until done (max 120)
+}
+Placed copies land in Workspace.BlenderBridgeUploaded with BlenderId/AssetId attributes, and Blender objects get the assetID custom property.]],function(args)
+	if Upload.Busy or CurrentJob then
+		error(`An upload is already running (job {if CurrentJob then CurrentJob.id else "?"})`,0)
+	end
+	if not Connected() then
+		error("Not connected to Blender",0)
+	end
+	local creator,cerr = Account.Creator(args.creator or args.groupId)
+	if not creator then
+		error(cerr,0)
+	end
+	local wanted = nil
+	if args.only ~= nil then
+		wanted = {}
+		local list = if type(args.only) == "table" then args.only else { args.only }
+		for _,v in list do
+			wanted[tostring(v)] = true
+		end
+	end
+	local replace = if args.replace == nil then Settings.Get("uploadReplace") ~= false else args.replace == true
+	local textures = if args.textures == nil then Settings.Get("uploadTextures") ~= false else args.textures == true
+	local groups = {}
+	for _,g in Upload.Groups() do
+		if not wanted or Matches(g,wanted) then
+			local override = Lookup(args.assetIds,g)
+			if override ~= nil then
+				override = tostring(override)
+				if not string.match(override,"^%d+$") then
+					error(`assetIds for {g.assetName} must be a numeric asset id`,0)
+				end
+				g.assetId = override
+			end
+			table.insert(groups,g)
+		end
+	end
+	if #groups == 0 then
+		local s = SyncState()
+		error("Nothing to upload" .. (if wanted then " matches `only`" else "") .. ` (preview objects built: {Count(Scene.Items)}, pending: {s.pending}). Call waitSynced or objects/groups to check.`,0)
+	end
+
+	NextJob += 1
+	local job = {
+		id = tostring(NextJob),
+		state = "running",
+		creator = { type = creator.CreatorType.Name,id = creator.CreatorId,name = creator.Label },
+		replace = replace,
+		textures = textures,
+		started = os.time(),
+		startedClock = os.clock(),
+		okCount = 0,
+		failCount = 0,
+		cancelled = false,
+		items = {},
+	}
+	local jobs = {}
+	for i,g in groups do
+		local it = {
+			name = g.assetName,
+			key = g.asset,
+			objects = g.names,
+			state = "queued",
+			text = "Waiting",
+			progress = 0,
+			targetAssetId = if replace then g.assetId else nil,
+			placed = {},
+		}
+		job.items[i] = it
+		local desc = if type(args.description) == "table" then Lookup(args.description,g) else args.description
+		table.insert(jobs,{
+			group = g,
+			description = tostring(desc or ""),
+			replace = replace,
+			textures = textures,
+			status = function(state,text,frac)
+				it.state,it.text,it.progress = state,text,frac or it.progress
+			end,
+			done = function(r)
+				it.assetId,it.version,it.replaced = r.assetId,r.version,r.replaced
+				it.meshes,it.images,it.animations = r.meshes,r.images,r.animations
+			end,
+			placed = function(inst)
+				table.insert(it.placed,inst:GetFullName())
+			end,
+		})
+	end
+	Jobs[job.id] = job
+	table.insert(JobOrder,job.id)
+	while #JobOrder > 20 do
+		Jobs[table.remove(JobOrder,1)] = nil
+	end
+	CurrentJob = job
+	Agent.Mirror()
+	table.insert(WorkQueue,function()
+		local ok,a,b = pcall(Upload.Run,jobs,creator,function()
+			return job.cancelled
+		end,function(index)
+			job.progressText = `Uploading {index} of {#jobs} · {jobs[index].group.display}`
+		end)
+		if ok then
+			job.okCount,job.failCount = a,b
+		else
+			job.error = tostring(a)
+			Bridge.Log("Agent upload crashed: " .. tostring(a),true)
+			Upload.Busy = false
+			Bridge.UploadFinished()
+		end
+		job.state = if not ok then "error" elseif job.cancelled then "cancelled" else "done"
+		job.finished = os.time()
+		job.finishedClock = os.clock()
+		CurrentJob = nil
+		Agent.Mirror()
+	end)
+	if tonumber(args.wait) then
+		WaitFor(Clamp(args.wait,0),function()
+			return job.state ~= "running"
+		end)
+	end
+	return { jobId = job.id,job = JobView(job,job.state ~= "running") }
+end)
+
+Command("job","Status of an upload job. args: { id = latest, wait = seconds to block until it finishes (max 120) }. Finished jobs include mesh/image/animation asset ids.",function(args)
+	local id = if args.id then tostring(args.id) else JobOrder[#JobOrder]
+	local job = id and Jobs[id]
+	if not job then
+		error("No such job",0)
+	end
+	if tonumber(args.wait) then
+		WaitFor(Clamp(args.wait,0),function()
+			return job.state ~= "running"
+		end)
+	end
+	return JobView(job,job.state ~= "running")
+end)
+
+Command("jobs","Recent upload jobs (newest last).",function()
+	local out = {}
+	for _,id in JobOrder do
+		local j = Jobs[id]
+		table.insert(out,{ id = j.id,state = j.state,succeeded = j.okCount,failed = j.failCount,items = #j.items })
+	end
+	return { jobs = out,running = if CurrentJob then CurrentJob.id else nil }
+end)
+
+Command("cancel","Cancel the running upload after the asset currently uploading. args: { id? }",function(args)
+	local job = if args.id then Jobs[tostring(args.id)] else CurrentJob
+	if not job or job.state ~= "running" then
+		error("No running job",0)
+	end
+	job.cancelled = true
+	return { id = job.id }
+end)
+
+Command("history","Past uploads saved with the plugin (newest first). args: { limit = 5, source = false } - source=true adds a Lua table of every asset id.",function(args)
+	local limit = math.clamp(tonumber(args.limit) or 5,1,200)
+	local out = {}
+	for i = #History.Entries,math.max(1,#History.Entries - limit + 1),-1 do
+		local e = History.Entries[i]
+		local view = { time = e.time,when = History.When(e.time),owner = e.owner,objects = e.objects }
+		if args.source then
+			view.source = History.Source(e)
+		end
+		table.insert(out,view)
+	end
+	return { total = #History.Entries,entries = out }
+end)
+
+Command("settings","Read settings, or change them with args { set = { key = value } }. Keys/types come from the defaults; unknown keys are rejected.",function(args)
+	local changed = {}
+	if type(args.set) == "table" then
+		for key,value in args.set do
+			local default = Settings.Defaults[key]
+			if default == nil then
+				error(`Unknown setting {key}`,0)
+			end
+			if type(default) == "number" then
+				value = tonumber(value)
+			end
+			if typeof(value) ~= typeof(default) then
+				error(`{key} must be a {typeof(default)}`,0)
+			end
+			Settings.Set(key,value)
+			changed[key] = value
+		end
+	end
+	return { settings = Settings.Values,defaults = Settings.Defaults,changed = changed }
+end)
+
+Command("log","Recent plugin log lines. args: { n = 30 }",function(args)
+	local n = math.clamp(tonumber(args.n) or 30,1,60)
+	local lines = {}
+	for i = math.max(1,#Bridge.Lines - n + 1),#Bridge.Lines do
+		table.insert(lines,Bridge.Lines[i])
+	end
+	return { lines = lines }
+end)
+
+Command("placeGreyboxes","Copy greybox parts (objects with the greybox flag) into Workspace.BlenderBridgeUploaded without uploading.",function()
+	return { placed = Upload.PlaceGreyboxes() }
+end)
+
+Command("playAnim","Preview a Blender action on a rigged object. args: { object = name or id, anim = action name (default: first) }",function(args)
+	local id = FindItemId(args.object)
+	if not id then
+		error("No such object",0)
+	end
+	local d = Scene.Desired[id]
+	local key
+	for _,k in (d.rig and d.rig.an) or {} do
+		if args.anim == nil or AnimName(k) == args.anim or k == args.anim then
+			key = k
+			break
+		end
+	end
+	if not key then
+		error("That object has no such animation; see objects().animations",0)
+	end
+	local ok,err = Rigs.Play(id,key)
+	if not ok then
+		error(err,0)
+	end
+	return { playing = AnimName(key) }
+end)
+
+Command("stopAnims","Stop every previewed animation.",function()
+	Rigs.StopAll()
+	return {}
+end)
+
+Command("camera","Camera preview. args: { mode = 'live' (follow Blender's scene camera) | 'viewport' (follow Blender's 3D view) | 'off' | 'play' (play the camera animation) | 'stop' }",function(args)
+	local mode = string.lower(tostring(args.mode or ""))
+	if mode == "live" then
+		Settings.Set("cameraLive",true)
+	elseif mode == "viewport" then
+		Settings.Set("cameraViewport",true)
+	elseif mode == "off" then
+		Camera.Stop()
+		Settings.Set("cameraLive",false)
+		Settings.Set("cameraViewport",false)
+	elseif mode == "play" then
+		local ok,err = Camera.Play()
+		if not ok then
+			error(err,0)
+		end
+	elseif mode == "stop" then
+		Camera.Stop()
+	else
+		error("mode must be live, viewport, off, play or stop",0)
+	end
+	return { cameraLive = Settings.Get("cameraLive"),cameraViewport = Settings.Get("cameraViewport"),playing = Camera.Playing }
+end)
+
+Command("focus","Point the Studio camera at the preview (or one object) so a screenshot shows it. args: { object? = name or id, target? = 'uploaded' to frame Workspace.BlenderBridgeUploaded, distance? = multiplier (1) }",function(args)
+	local center,size
+	if args.target == "uploaded" then
+		local folder = workspace:FindFirstChild(Upload.OUTPUT_NAME)
+		local minV,maxV = Vector3.one * math.huge,-Vector3.one * math.huge
+		local found = false
+		for _,p in (if folder then folder:GetDescendants() else {}) do
+			if p:IsA("BasePart") then
+				minV = minV:Min(p.Position - p.Size / 2)
+				maxV = maxV:Max(p.Position + p.Size / 2)
+				found = true
+			end
+		end
+		if not found then
+			error("Nothing uploaded yet",0)
+		end
+		center,size = (minV + maxV) / 2,(maxV - minV).Magnitude
+	elseif args.object then
+		local id = FindItemId(args.object)
+		local item = id and Scene.Items[id]
+		if not item then
+			error("No such built object",0)
+		end
+		local minV,maxV = Vector3.one * math.huge,-Vector3.one * math.huge
+		for _,p in item.parts do
+			minV = minV:Min(p.Position - p.Size / 2)
+			maxV = maxV:Max(p.Position + p.Size / 2)
+		end
+		center,size = (minV + maxV) / 2,(maxV - minV).Magnitude
+	else
+		center,size = Scene.Bounds()
+		if not center then
+			error("The preview is empty",0)
+		end
+	end
+	size = math.max(size,2) * (tonumber(args.distance) or 1)
+	local cam = workspace.CurrentCamera
+	local eye = center + Vector3.new(1,0.7,1).Unit * size * 0.9
+	cam.CFrame = CFrame.lookAt(eye,center)
+	cam.Focus = CFrame.new(center)
+	return { center = center,size = size }
+end)
+
+--[[ Dispatch ]]
+local function Handle(command,args)
+	if type(command) ~= "string" then
+		return { ok = false,error = "First argument must be a command name; try \"help\"" }
+	end
+	if type(args) == "string" and args ~= "" then
+		local ok,decoded = pcall(HttpService.JSONDecode,HttpService,args)
+		if not ok or type(decoded) ~= "table" then
+			return { ok = false,error = "args string isn't a JSON object" }
+		end
+		args = decoded
+	elseif type(args) ~= "table" then
+		args = {}
+	end
+	local fn = Commands[string.lower(command)]
+	if not fn then
+		return { ok = false,error = `Unknown command {command}; try "help"` }
+	end
+	local ok,res = pcall(fn,args)
+	if not ok then
+		return { ok = false,command = command,error = tostring(res) }
+	end
+	res = res or {}
+	res.ok = true
+	return res
+end
+
+function Agent.Call(command,args)
+	return Encode(Handle(command,args))
+end
+
+-- Live state mirrored onto the folder's attributes
+function Agent.Mirror()
+	local f = Folder
+	if not f then
+		return
+	end
+	local s = SyncState()
+	local n = Scene.Count()
+	f:SetAttribute("State",Connection.State)
+	f:SetAttribute("Detail",Connection.Detail)
+	f:SetAttribute("File",Bridge.Blender.file or "")
+	f:SetAttribute("Objects",n)
+	f:SetAttribute("Pending",s.pending)
+	f:SetAttribute("Busy",Bridge.Busy)
+	f:SetAttribute("Settled",s.settled)
+	f:SetAttribute("Uploading",Upload.Busy)
+	f:SetAttribute("Job",if CurrentJob then CurrentJob.id else "")
+	f:SetAttribute("JobProgress",if CurrentJob then CurrentJob.progressText or "" else "")
+end
+
+function Agent.Init()
+	local old = CoreGui:FindFirstChild(FOLDER_NAME)
+	if old then
+		old:Destroy()
+	end
+	local f = Instance.new("Folder")
+	f.Name = FOLDER_NAME
+	f.Archivable = false
+	f:SetAttribute("ApiVersion",API_VERSION)
+	f:SetAttribute("Version",Info.VERSION)
+	local call = Instance.new("BindableFunction")
+	call.Name = "Call"
+	call.OnInvoke = Agent.Call
+	call.Parent = f
+	-- Fires (event, json) for "state" changes, "log" lines and "job" updates, for agents that prefer listening
+	local event = Instance.new("BindableEvent")
+	event.Name = "Event"
+	event.Parent = f
+	f.Parent = CoreGui
+	Folder = f
+	Connection.StateChanged:Connect(function(state,detail)
+		event:Fire("state",Encode({ state = state,detail = detail }))
+		Agent.Mirror()
+	end)
+	local lastLine = nil
+	Bridge.Changed:Connect(function()
+		local line = Bridge.Lines[#Bridge.Lines]
+		if line and line ~= lastLine then
+			lastLine = line
+			event:Fire("log",line)
+		end
+	end)
+	Agent.Mirror()
+	-- Started from the plugin script itself, so queued uploads run with the plugin's identity
+	task.spawn(function()
+		while Folder == f do
+			local work = table.remove(WorkQueue,1)
+			if work then
+				local ok,err = pcall(work)
+				if not ok then
+					Bridge.Log("Agent work failed: " .. tostring(err),true)
+				end
+			else
+				task.wait(0.1)
+			end
+		end
+	end)
+end
+
+function Agent.Tick()
+	Agent.Mirror()
+end
+
+function Agent.Shutdown()
+	if Folder then
+		Folder:Destroy()
+		Folder = nil
+	end
+end
+
+return Agent
+]]></ProtectedString>
+				<string name="ScriptGuid">{8D68F008-F13D-41CA-B0FF-B158B7022BEA}</string>
+				<BinaryString name="AttributesSerialize"/>
+				<SecurityCapabilities name="Capabilities">0</SecurityCapabilities>
+				<bool name="DefinesCapabilities">false</bool>
+				<string name="Name">Agent</string>
+				<int64 name="SourceAssetId">-1</int64>
+				<SharedString name="Tags">yuZpQdnvvUBOTYh1jqZ2cA==</SharedString>
+			</Properties>
+		</Item>
+		<Item class="ModuleScript" referent="RBX5E4F51EF13244056939B4CF96A9381C4">
+			<Properties>
+				<Content name="LinkedSource"><null/></Content>
+				<ProtectedString name="Source"><![CDATA[local AssetIds = require(script.Parent.AssetIds)
+local Camera = require(script.Parent.Camera)
+local Codec = require(script.Parent.Codec)
+local Connection = require(script.Parent.Connection)
+local Instances = require(script.Parent.Instances)
+local ImageDecode = require(script.Parent.ImageDecode)
+local MeshBuilder = require(script.Parent.MeshBuilder)
+local Rigs = require(script.Parent.Rigs)
+local Scene = require(script.Parent.Scene)
+local Settings = require(script.Parent.Settings)
+local Signal = require(script.Parent.Signal)
+local Store = require(script.Parent.Store)
+
+--[[ Bridge ]]
+local Bridge = {}
+
+Bridge.Blender = {}
+Bridge.RemoteStats = {}
+Bridge.Lines = {}
+Bridge.Changed = Signal.new()
+Bridge.Busy = false
+Bridge.Uploading = false
+-- os.clock() of the last scene/resource message from Blender (pings and stats don't count); the agent API uses it to tell when a sync has settled
+Bridge.ContentAt = 0
+
+
+local Queue = {}
+local QueueHead = 1
+local QueuedInst = {}
+local Requested = {}
+local Syncing = nil
+local ApplyingRemoteConfig = false
+local LastGc = os.clock()
+local LastRetry = os.clock()
+local PendingMeta = {}
+local ClearWhenIdle = false
+local REMOTE_KEYS = { textures = "textures",maxTex = "maxTex",encoding = "encoding" }
+local MeshFailures = {}
+local MAX_MESH_ATTEMPTS = 10
+local FAILURE_KEEP = 4
+
+function Bridge.Log(text,isError)
+	local line = os.date("%H:%M:%S") .. "  " .. text
+	table.insert(Bridge.Lines,line)
+	if #Bridge.Lines > 60 then
+		table.remove(Bridge.Lines,1)
+	end
+	if isError then
+		warn("[BlenderBridge] " .. text)
+	end
+	Bridge.Changed:Fire()
+end
+
+--[[ Build Queue ]]
+local function Queued()
+	return #Queue - QueueHead + 1
+end
+
+Bridge.Queued = Queued
+
+local function Request(missing)
+	local now = os.clock()
+	local out = { t = "need" }
+	local any = false
+	for kind,keys in missing do
+		for _,key in keys do
+			if not Requested[key] or now - Requested[key] > 5 then
+				Requested[key] = now
+				out[kind] = out[kind] or {}
+				table.insert(out[kind],key)
+				any = true
+			end
+		end
+	end
+	if any then
+		Connection.Send(out)
+	end
+end
+
+local function ReleaseUnused(keep,protect)
+	local freed = Store.GC(keep,protect)
+	if next(freed) then
+		local msg = { t = "release" }
+		for kind,keys in freed do
+			msg[kind] = keys
+		end
+		Connection.Send(msg)
+	end
+	return freed
+end
+
+local function InUse()
+	local keep = {}
+	for _,d in Scene.Desired do
+		local a = d.a and Store.Asset[d.a]
+		if d.a then
+			keep[d.a] = true
+		end
+		if a then
+			for _,p in a.parts do
+				keep[p[1]] = true
+				keep[p[2]] = true
+				local m = Store.Mat[p[2]]
+				for _,tkey in (if m then m.desc.maps else nil) or {} do
+					keep[tkey] = true
+				end
+			end
+		end
+	end
+	return keep
+end
+
+local function FreedCount(freed)
+	local n = 0
+	for _,keys in freed do
+		n += #keys
+	end
+	return n
+end
+
+local function RetryPending()
+	for id in table.clone(Scene.Pending) do
+		if not QueuedInst[id] then
+			local missing = Scene.Apply(id)
+			if missing then
+				Request(missing)
+			end
+		end
+	end
+end
+
+-- Builders
+local function BuildTexture(msg)
+	local h = msg.header
+	local ok,pixels = pcall(function()
+		local data = Codec.Payload(msg)
+		assert(data,"empty texture payload")
+		return ImageDecode.Decode(h.enc,data,h.w,h.h)
+	end)
+	if not ok then
+		if h.enc ~= "rgba" then
+			Bridge.Log(`Couldn't decode {string.upper(h.enc)} texture ({pixels}); asking Blender for raw pixels`)
+			Requested[h.k] = nil
+			Connection.Send({ t = "need",tex = { h.k },raw = { h.k } })
+			return
+		end
+		Store.AddTex(h.k,h.w,h.h,nil)
+		Bridge.Log("Texture failed: " .. tostring(pixels),true)
+		return
+	end
+	local built,err = Store.AddTex(h.k,h.w,h.h,pixels)
+	if not built then
+		local freed = ReleaseUnused(FAILURE_KEEP,InUse())
+		if next(freed) then
+			Store.Forget("tex",h.k)
+			built,err = Store.AddTex(h.k,h.w,h.h,pixels)
+		end
+	end
+	if not built then
+		Bridge.Log(`EditableImage {h.w}x{h.h} failed: {err}`,true)
+	end
+end
+
+local function BuildMesh(msg)
+	local h = msg.header
+	local ok,em = pcall(function()
+		local data = Codec.Payload(msg)
+		assert(data,"empty mesh payload")
+		return MeshBuilder.Build(h,data)
+	end)
+	local err
+	if ok then
+		local built,addErr = Store.AddMesh(h.k,h,em)
+		if built then
+			MeshFailures[h.k] = nil
+			return
+		end
+		err = addErr
+	else
+		err = tostring(em)
+	end
+	local n = (MeshFailures[h.k] or 0) + 1
+	MeshFailures[h.k] = n
+	local freed = ReleaseUnused(FAILURE_KEEP,InUse())
+	Requested[h.k] = os.clock()
+	if n >= MAX_MESH_ATTEMPTS then
+		MeshFailures[h.k] = nil
+		Store.AddMesh(h.k,h,nil)
+		Bridge.Log(`Mesh failed {n} times, giving up: {err}`,true)
+	elseif n == 1 then
+		Bridge.Log(`Mesh build failed ({err}); freed {FreedCount(freed)} unused cached resources and will retry`,true)
+	end
+end
+
+local function Process(job)
+	if job.kind == "inst" then
+		local id = job.id
+		QueuedInst[id] = nil
+		local missing = Scene.Apply(id)
+		if missing then
+			Request(missing)
+		end
+		local d = Scene.Desired[id]
+		if d and d.rig and d.rig.an then
+			local lack = {}
+			for _,key in d.rig.an do
+				if not Store.Anim[key] then
+					table.insert(lack,key)
+				end
+			end
+			if #lack > 0 then
+				Request({ anim = lack })
+			end
+		end
+		return
+	end
+	local msg = job.msg
+	local h = msg.header
+	Requested[h.k] = nil
+	if h.t == "tex" then
+		BuildTexture(msg)
+	elseif h.t == "mesh" then
+		BuildMesh(msg)
+	elseif h.t == "mat" then
+		Store.AddMat(h.k,h)
+	elseif h.t == "asset" then
+		Store.AddAsset(h.k,h.parts)
+	end
+	local nextJob = Queue[QueueHead]
+	if next(Scene.Pending) and (nextJob == nil or nextJob.kind ~= "res") then
+		RetryPending()
+	end
+end
+
+local WorkerRunning = false
+
+local function Worker()
+	while QueueHead <= #Queue do
+		local job = Queue[QueueHead]
+		Queue[QueueHead] = nil
+		QueueHead += 1
+		local ok,err = pcall(Process,job)
+		if not ok then
+			Bridge.Log("Build error: " .. tostring(err),true)
+		end
+	end
+	table.clear(Queue)
+	QueueHead = 1
+	WorkerRunning = false
+	Bridge.Busy = false
+	Bridge.Changed:Fire()
+end
+
+local function Enqueue(job)
+	table.insert(Queue,job)
+	if not WorkerRunning then
+		WorkerRunning = true
+		Bridge.Busy = true
+		task.spawn(Worker)
+	end
+end
+
+--[[ Messages ]]
+local function SendHello()
+	Connection.Send({ t = "hello",proto = 1,app = "roblox",place = game.Name,have = Store.Have(),viewport = Settings.Get("cameraViewport") == true })
+end
+
+local function FlushMeta()
+	if Connection.State ~= "Connected" or not Bridge.Blender.version then
+		return
+	end
+	for _,msg in PendingMeta do
+		Connection.Send(msg)
+	end
+	table.clear(PendingMeta)
+end
+
+function Bridge.SetMeta(meta)
+	meta.t = "setmeta"
+	table.insert(PendingMeta,meta)
+	FlushMeta()
+end
+
+local function ClearAll()
+	Rigs.StopAll()
+	Camera.Reset()
+	table.clear(Queue)
+	QueueHead = 1
+	table.clear(QueuedInst)
+	table.clear(Requested)
+	Syncing = nil
+	Scene.Clear()
+	Store.Clear()
+	Bridge.Changed:Fire()
+end
+
+local function OnRaw(text)
+	local msg = Codec.Parse(text)
+	if not msg then
+		return
+	end
+	local h = msg.header
+	local t = h.t
+	if t ~= "pong" and t ~= "stats" then
+		Bridge.ContentAt = os.clock()
+	end
+	if t == "tex" or t == "mesh" or t == "mat" or t == "asset" then
+		Enqueue({ kind = "res",msg = msg })
+	elseif t == "inst" then
+		Scene.Desired[h.id] = h
+		if Syncing then
+			Syncing[h.id] = true
+		end
+		if not Scene.TryTransform(h.id) and not QueuedInst[h.id] then
+			QueuedInst[h.id] = true
+			Enqueue({ kind = "inst",id = h.id })
+		end
+	elseif t == "del" then
+		for _,id in h.ids do
+			Scene.Remove(id)
+		end
+	elseif t == "sync" then
+		if h.phase == "begin" then
+			Syncing = {}
+		elseif Syncing then
+			local seen = Syncing
+			Syncing = nil
+			local stale = 0
+			for id in table.clone(Scene.Desired) do
+				if not seen[id] then
+					Scene.Remove(id)
+					stale += 1
+				end
+			end
+			for id in table.clone(Scene.Items) do
+				if not seen[id] then
+					Scene.Remove(id)
+					stale += 1
+				end
+			end
+			if stale > 0 then
+				Bridge.Log(`Removed {stale} objects no longer in Blender`)
+			end
+		end
+	elseif t == "hello" then
+		Bridge.Blender = h
+		Instances.Connected(h)
+		Bridge.Log(`Connected to Blender {h.version} ({h.file})`)
+		SendHello()
+		FlushMeta()
+	elseif t == "config" then
+		ApplyingRemoteConfig = true
+		for remote,key in REMOTE_KEYS do
+			if h[remote] ~= nil then
+				Settings.Set(key,h[remote])
+			end
+		end
+		ApplyingRemoteConfig = false
+		Bridge.Blender.zstd = h.zstd
+		Bridge.Changed:Fire()
+	elseif t == "stats" then
+		Bridge.RemoteStats = h
+		Bridge.Changed:Fire()
+	elseif t == "pong" then
+		Connection.Pong(h.ts)
+	elseif t == "ids" then
+		AssetIds.Seed("mesh",h.meshes)
+		AssetIds.Seed("image",h.textures)
+		AssetIds.SeedAnims(h.anims)
+	elseif t == "anim" then
+		Requested[h.k] = nil
+		local data = Codec.Payload(msg)
+		if data then
+			Store.AddAnim(h.k,h,data)
+			Bridge.Changed:Fire()
+		end
+	elseif t == "pose" then
+		Scene.SetPose(h.id,h.T)
+	elseif t == "cam" then
+		Camera.SetLive(h)
+	elseif t == "vp" then
+		Camera.SetView(h)
+	elseif t == "camanim" then
+		Camera.OnAnim(h)
+	elseif t == "metaok" then
+		local n = if type(h.objects) == "table" then #h.objects else 0
+		Bridge.Log(`Saved assetID {h.assetID} on {n} Blender object{if n == 1 then "" else "s"}`)
+	end
+end
+
+--[[ Lifecycle ]]
+function Bridge.Init()
+	Connection.OnRaw(OnRaw)
+	Connection.StateChanged:Connect(function(state,detail)
+		if state == "Connected" then
+			table.clear(Requested)
+		elseif state == "Error" then
+			Bridge.Log(detail)
+		end
+		if state == "Disconnected" or state == "Error" or state == "Waiting" then
+			Bridge.Blender = {}
+			if next(Scene.Items) or next(Scene.Desired) or next(Store.Asset) then
+				if Bridge.Uploading then
+					ClearWhenIdle = true
+				else
+					ClearAll()
+					Bridge.Log("Disconnected - preview cleared")
+				end
+			end
+		end
+		Bridge.Changed:Fire()
+	end)
+	Settings.Changed:Connect(function(key,value)
+		if key == "scale" or key == "offset" then
+			Scene.Relayout()
+			Camera.ApplyLive()
+			if key == "scale" then
+				Rigs.Invalidate()
+			end
+		elseif key == "greyboxParts" then
+			for id,d in Scene.Desired do
+				if d.gb and not QueuedInst[id] then
+					QueuedInst[id] = true
+					Enqueue({ kind = "inst",id = id })
+				end
+			end
+		elseif key == "cameraLive" then
+			if value then
+				Settings.Set("cameraViewport",false)
+			end
+			Camera.ApplyLive()
+		elseif key == "cameraViewport" then
+			if value then
+				Settings.Set("cameraLive",false)
+			end
+			Camera.WatchViewport(value == true)
+		elseif key == "castShadow" or key == "doubleSided" then
+			Scene.Restyle()
+		elseif key == "lockedObjects" then
+			Scene.ApplyLocking()
+		elseif key == "labels" then
+			Scene.RefreshLabels()
+		elseif key == "groupByCollection" then
+			Scene.Regroup()
+		elseif REMOTE_KEYS[key] and not ApplyingRemoteConfig then
+			Connection.Send({ t = "config",[key] = value })
+		elseif key == "port" then
+			Instances.Refresh()
+		elseif key == "host" then
+			Instances.Refresh()
+			if Connection.State ~= "Disconnected" then
+				Connection.Connect()
+			end
+		end
+		Bridge.Changed:Fire()
+	end)
+end
+
+function Bridge.Tick()
+	Connection.Tick()
+	Instances.Tick()
+	if os.clock() - LastGc > 5 then
+		LastGc = os.clock()
+		ReleaseUnused(Settings.Get("cacheSeconds"))
+	end
+	if next(Scene.Pending) and not WorkerRunning then
+		RetryPending()
+	end
+	if os.clock() - LastRetry > 5 and not WorkerRunning then
+		LastRetry = os.clock()
+		for id,item in Scene.Items do
+			if item.asset and not QueuedInst[id] and Store.ResetFailed(item.asset) then
+				Scene.Invalidate(id)
+				QueuedInst[id] = true
+				Enqueue({ kind = "inst",id = id })
+			end
+		end
+	end
+end
+
+-- Resources asked for in the last 5 seconds that haven't arrived yet
+function Bridge.Outstanding()
+	local now,n = os.clock(),0
+	for _,at in Requested do
+		if now - at < 5 then
+			n += 1
+		end
+	end
+	return n
+end
+
+function Bridge.IsSyncing()
+	return Syncing ~= nil
+end
+
+function Bridge.Resync()
+	Connection.Send({ t = "resync" })
+	Bridge.Log("Requested a full resync")
+end
+
+function Bridge.UploadFinished()
+	Bridge.Uploading = false
+	if ClearWhenIdle then
+		ClearWhenIdle = false
+		if Connection.State ~= "Connected" then
+			ClearAll()
+			Bridge.Log("Disconnected - preview cleared")
+		end
+	end
+	Bridge.Changed:Fire()
+end
+
+function Bridge.Clear()
+	if Bridge.Uploading then
+		Bridge.Log("Can't clear the preview while an upload is running")
+		return
+	end
+	ClearAll()
+	if Connection.State == "Connected" then
+		SendHello()
+	end
+	Bridge.Log("Preview cleared")
+end
+
+function Bridge.Shutdown()
+	Connection.Shutdown()
+	table.clear(Queue)
+	QueueHead = 1
+	Scene.Clear()
+	Store.Clear()
+end
+
+return Bridge
+]]></ProtectedString>
+				<string name="ScriptGuid">{7407004D-0AB2-4EB3-A38A-80C6BE523992}</string>
+				<BinaryString name="AttributesSerialize"/>
+				<SecurityCapabilities name="Capabilities">0</SecurityCapabilities>
+				<bool name="DefinesCapabilities">false</bool>
+				<string name="Name">Bridge</string>
+				<int64 name="SourceAssetId">-1</int64>
+				<SharedString name="Tags">yuZpQdnvvUBOTYh1jqZ2cA==</SharedString>
+			</Properties>
+		</Item>
+		<Item class="ModuleScript" referent="RBXAB030D4D6616484EA2E586D294F8DCAA">
+			<Properties>
+				<Content name="LinkedSource"><null/></Content>
+				<ProtectedString name="Source"><![CDATA[local RunService = game:GetService("RunService")
+
+local Connection = require(script.Parent.Connection)
+local Scene = require(script.Parent.Scene)
+local Settings = require(script.Parent.Settings)
+local Signal = require(script.Parent.Signal)
+
+local Camera = {}
+
+Camera.Live = nil
+Camera.View = nil
+Camera.Anim = nil
+Camera.Playing = false
+Camera.Waiting = false
+Camera.Changed = Signal.new()
+Camera.Started = Signal.new()
+
+local Saved = nil
+local Stepper = nil
+local Clock = 0
+local Followers = {}
+
+--[[ Studio Camera ]]
+local function Frame(p,r)
+	local k = Settings.Get("scale")
+	local off = Settings.Offset()
+	return CFrame.new(p[1] * k + off.X,p[2] * k + off.Y,p[3] * k + off.Z,r[1],r[2],r[3],r[4],r[5],r[6],r[7],r[8],r[9])
+end
+
+local function Save()
+	if not Saved then
+		local cam = workspace.CurrentCamera
+		Saved = { cf = cam.CFrame,focus = cam.Focus,fov = cam.FieldOfView }
+	end
+end
+
+local function Restore()
+	if Saved then
+		local cam = workspace.CurrentCamera
+		cam.CFrame = Saved.cf
+		cam.Focus = Saved.focus
+		cam.FieldOfView = Saved.fov
+		Saved = nil
+	end
+end
+
+local function Look(cf,fov)
+	local cam = workspace.CurrentCamera
+	cam.CFrame = cf
+	cam.Focus = cf * CFrame.new(0,0,-10)
+	if fov then
+		cam.FieldOfView = math.clamp(fov,1,120)
+	end
+end
+
+--[[ Live View ]]
+function Camera.ApplyLive()
+	if Camera.Playing then
+		return
+	end
+	local source = nil
+	if Settings.Get("cameraViewport") == true then
+		source = Camera.View
+	elseif Settings.Get("cameraLive") == true then
+		source = Camera.Live
+	end
+	if source then
+		Save()
+		Look(Frame(source.p,source.r),source.fov)
+	else
+		Restore()
+	end
+end
+
+function Camera.SetLive(h)
+	Camera.Live = if h.none then nil else h
+	Camera.ApplyLive()
+	Camera.Changed:Fire()
+end
+
+-- Blender's 3D viewport, streamed only while Studio asks for it
+function Camera.SetView(h)
+	local had = Camera.View ~= nil
+	Camera.View = if h.none then nil else h
+	Camera.ApplyLive()
+	if had ~= (Camera.View ~= nil) then
+		Camera.Changed:Fire()
+	end
+end
+
+function Camera.WatchViewport(on)
+	if not on then
+		Camera.View = nil
+	end
+	Connection.Send({ t = "viewport",on = on })
+	Camera.ApplyLive()
+	Camera.Changed:Fire()
+end
+
+--[[ Animation Preview ]]
+local function Step(dt)
+	local a = Camera.Anim
+	if not a then
+		return
+	end
+	Clock += dt
+	local n = #a.frames
+	local t = if n > 1 then (Clock * a.fps) % (n - 1) else 0
+	local i = math.floor(t)
+	local frac = t - i
+	local cf = a.frames[i + 1]:Lerp(a.frames[math.min(i + 2,n)],frac)
+	local fov = a.fov
+	if type(fov) == "table" then
+		local f0 = fov[i + 1]
+		local f1 = fov[math.min(i + 2,n)]
+		fov = if f0 and f1 then f0 + (f1 - f0) * frac else f0
+	end
+	Look(cf,fov)
+	for id,rel in Followers do
+		Scene.Follow(id,cf * rel)
+	end
+end
+
+local function Start()
+	local live = Camera.Live
+	Save()
+	table.clear(Followers)
+	if live then
+		local liveCf = Frame(live.p,live.r)
+		for id,item in Scene.Items do
+			local d = Scene.Desired[id]
+			if d and d.cam and item.pivot then
+				Followers[id] = liveCf:ToObjectSpace(item.pivot)
+			end
+		end
+	end
+	Clock = 0
+	Camera.Playing = true
+	if not Stepper then
+		Stepper = RunService.Heartbeat:Connect(Step)
+	end
+	Step(0)
+	Camera.Started:Fire()
+	Camera.Changed:Fire()
+end
+
+function Camera.Play()
+	if not Camera.Live then
+		return false,"Blender has no active camera"
+	end
+	Camera.Waiting = true
+	Connection.Send({ t = "camanim" })
+	Camera.Changed:Fire()
+	return true,nil
+end
+
+function Camera.OnAnim(h)
+	local waiting = Camera.Waiting
+	Camera.Waiting = false
+	if h.none or not h.n or h.n < 1 or type(h.f) ~= "table" then
+		Camera.Changed:Fire()
+		return
+	end
+	local frames = table.create(h.n)
+	for i = 0,h.n - 1 do
+		local o = i * 12
+		local f = h.f
+		frames[i + 1] = Frame({ f[o + 1],f[o + 2],f[o + 3] },{ f[o + 4],f[o + 5],f[o + 6],f[o + 7],f[o + 8],f[o + 9],f[o + 10],f[o + 11],f[o + 12] })
+	end
+	Camera.Anim = { name = h.name,fps = if (h.fps or 0) > 0 then h.fps else 24,fov = h.fov,frames = frames }
+	if waiting then
+		Start()
+	else
+		Camera.Changed:Fire()
+	end
+end
+
+function Camera.Stop()
+	if Stepper then
+		Stepper:Disconnect()
+		Stepper = nil
+	end
+	local was = Camera.Playing or Camera.Waiting
+	Camera.Playing = false
+	Camera.Waiting = false
+	for id in Followers do
+		Scene.Follow(id,nil)
+	end
+	table.clear(Followers)
+	if was then
+		Restore()
+		Camera.ApplyLive()
+	end
+	Camera.Changed:Fire()
+end
+
+function Camera.Reset()
+	Camera.Stop()
+	Camera.Live = nil
+	Camera.View = nil
+	Camera.Anim = nil
+	Restore()
+	Camera.Changed:Fire()
+end
+
+return Camera
+]]></ProtectedString>
+				<string name="ScriptGuid">{885751E5-96D5-4AF5-A230-9B8773DA70FA}</string>
+				<BinaryString name="AttributesSerialize"/>
+				<SecurityCapabilities name="Capabilities">0</SecurityCapabilities>
+				<bool name="DefinesCapabilities">false</bool>
+				<string name="Name">Camera</string>
+				<int64 name="SourceAssetId">-1</int64>
+				<SharedString name="Tags">yuZpQdnvvUBOTYh1jqZ2cA==</SharedString>
+			</Properties>
+		</Item>
+		<Item class="ModuleScript" referent="RBX9C532AD4C71F4F15A3C8F51DA669B545">
+			<Properties>
+				<Content name="LinkedSource"><null/></Content>
+				<ProtectedString name="Source"><![CDATA[local HttpService = game:GetService("HttpService")
+local EncodingService = game:GetService("EncodingService")
+
+local Codec = {}
+
+
+function Codec.Parse(text)
+	local nl = string.find(text,"\n",1,true)
+	local head = if nl then string.sub(text,1,nl - 1) else text
+	local ok,header = pcall(HttpService.JSONDecode,HttpService,head)
+	if not ok or type(header) ~= "table" then
+		return nil
+	end
+	return { header = header,body = if nl then string.sub(text,nl + 1) else nil }
+end
+
+function Codec.Payload(msg)
+	local body = msg.body
+	if body == nil or #body == 0 then
+		return nil
+	end
+	local raw = EncodingService:Base64Decode(buffer.fromstring(body))
+	if msg.header.z == 1 then
+		raw = EncodingService:DecompressBuffer(raw,Enum.CompressionAlgorithm.Zstd)
+	end
+	return raw
+end
+
+function Codec.Encode(t)
+	return HttpService:JSONEncode(t)
+end
+
+return Codec
+]]></ProtectedString>
+				<string name="ScriptGuid">{27E5911C-8413-4AD3-AC47-E64E026413D9}</string>
+				<BinaryString name="AttributesSerialize"/>
+				<SecurityCapabilities name="Capabilities">0</SecurityCapabilities>
+				<bool name="DefinesCapabilities">false</bool>
+				<string name="Name">Codec</string>
+				<int64 name="SourceAssetId">-1</int64>
+				<SharedString name="Tags">yuZpQdnvvUBOTYh1jqZ2cA==</SharedString>
+			</Properties>
+		</Item>
+		<Item class="ModuleScript" referent="RBXD28D26406BF4423E915C24265A30C652">
+			<Properties>
+				<Content name="LinkedSource"><null/></Content>
+				<ProtectedString name="Source"><![CDATA[local HttpService = game:GetService("HttpService")
+local Codec = require(script.Parent.Codec)
+local Settings = require(script.Parent.Settings)
+local Signal = require(script.Parent.Signal)
+
+local Connection = {}
+
+Connection.State = "Disconnected"
+Connection.Detail = ""
+Connection.Latency = nil
+Connection.StateChanged = Signal.new()
+
+Connection.Target = nil
+Connection.Resolve = nil
+
+local Client = nil
+local Attempt = 0
+local Wanted = false
+local UserStopped = false
+local LastReceive = 0
+local ConnectStarted = 0
+local Parts = {}
+local RawHandler = nil
+
+--[[ State ]]
+local function SetState(state,detail)
+	if Connection.State == state and Connection.Detail == (detail or "") then
+		return
+	end
+	Connection.State = state
+	Connection.Detail = detail or ""
+	Connection.StateChanged:Fire(state,Connection.Detail)
+end
+
+local function DropClient()
+	local c = Client
+	Client = nil
+	table.clear(Parts)
+	if c then
+		pcall(function()
+			c:Close()
+		end)
+	end
+end
+
+function Connection.OnRaw(fn)
+	RawHandler = fn
+end
+
+local function Deliver(text)
+	if string.sub(text,1,12) == '{"t":"part",' then
+		local msg = Codec.Parse(text)
+		if not msg then
+			return
+		end
+		local h = msg.header
+		local entry = Parts[h.id]
+		if not entry then
+			entry = { total = h.n,got = 0,chunks = table.create(h.n) }
+			Parts[h.id] = entry
+		end
+		entry.chunks[h.i + 1] = msg.body or ""
+		entry.got += 1
+		if entry.got == entry.total then
+			Parts[h.id] = nil
+			Deliver(table.concat(entry.chunks))
+		end
+		return
+	end
+	if RawHandler then
+		RawHandler(text)
+	end
+end
+
+function Connection.Inject(text)
+	Deliver(text)
+end
+
+--[[ WebSocket ]]
+function Connection.Connect(target)
+	Wanted = true
+	UserStopped = false
+	DropClient()
+	if target then
+		Connection.Target = target
+	end
+	local port = if Connection.Target then Connection.Target.port else Settings.Get("port")
+	local url = `ws://{Settings.Get("host")}:{port}`
+	SetState("Connecting",url)
+	ConnectStarted = os.clock()
+	local ok,c = pcall(function()
+		return HttpService:CreateWebStreamClient(Enum.WebStreamClientType.WebSocket,{ Url = url })
+	end)
+	if not ok then
+		SetState("Error",tostring(c))
+		return
+	end
+	Client = c
+	c.Opened:Connect(function()
+		if Client ~= c then
+			return
+		end
+		Attempt = 0
+		LastReceive = os.clock()
+		SetState("Connected",url)
+	end)
+	c.MessageReceived:Connect(function(text)
+		if Client ~= c then
+			return
+		end
+		LastReceive = os.clock()
+		Deliver(text)
+	end)
+	c.Error:Connect(function(code,err)
+		if Client ~= c then
+			return
+		end
+		DropClient()
+		SetState("Error",if code and code > 0 then `{err} ({code})` else err)
+	end)
+	c.Closed:Connect(function()
+		if Client ~= c then
+			return
+		end
+		DropClient()
+		SetState("Disconnected","Blender closed the connection")
+	end)
+end
+
+function Connection.Disconnect()
+	Wanted = false
+	UserStopped = true
+	DropClient()
+	SetState("Disconnected","")
+end
+
+function Connection.Wait(target)
+	DropClient()
+	Wanted = true
+	UserStopped = false
+	Connection.Target = target
+	ConnectStarted = os.clock()
+	SetState("Waiting",if target and target.file then `Looking for {target.file}` else "Open Blender with the add-on enabled")
+end
+
+function Connection.IsWanted()
+	return Wanted and not UserStopped
+end
+
+function Connection.Send(t)
+	local c = Client
+	if c and Connection.State == "Connected" then
+		local ok = pcall(function()
+			c:Send(Codec.Encode(t))
+		end)
+		if not ok then
+			DropClient()
+			SetState("Error","Send failed")
+		end
+	end
+end
+
+-- Heartbeat and timeouts
+function Connection.Tick()
+	local now = os.clock()
+	if Connection.State == "Connecting" and now - ConnectStarted > 6 then
+		DropClient()
+		SetState("Error","Timed out - is Blender running with the add-on enabled?")
+	elseif Connection.State == "Connected" then
+		if now - LastReceive > 20 then
+			DropClient()
+			SetState("Error","Blender stopped responding")
+		else
+			Connection.Send({ t = "ping",ts = now })
+		end
+	elseif Wanted and not UserStopped and (Connection.State == "Disconnected" or Connection.State == "Error" or Connection.State == "Waiting") then
+		local wait = math.min(2 ^ Attempt,8)
+		if now - ConnectStarted > wait then
+			Attempt += 1
+			local found = if Connection.Resolve then Connection.Resolve() else Connection.Target
+			if found then
+				Connection.Connect(found)
+			elseif Connection.State ~= "Waiting" then
+				Connection.Wait(Connection.Target)
+			else
+				ConnectStarted = now
+			end
+		end
+	end
+end
+
+function Connection.Pong(ts)
+	if ts then
+		Connection.Latency = (os.clock() - ts) * 1000
+	end
+end
+
+function Connection.Shutdown()
+	Wanted = false
+	DropClient()
+end
+
+return Connection
+]]></ProtectedString>
+				<string name="ScriptGuid">{EC602FFE-3EF7-4610-9BBA-5FE1EB721013}</string>
+				<BinaryString name="AttributesSerialize"/>
+				<SecurityCapabilities name="Capabilities">0</SecurityCapabilities>
+				<bool name="DefinesCapabilities">false</bool>
+				<string name="Name">Connection</string>
+				<int64 name="SourceAssetId">-1</int64>
+				<SharedString name="Tags">yuZpQdnvvUBOTYh1jqZ2cA==</SharedString>
+			</Properties>
+		</Item>
+		<Item class="ModuleScript" referent="RBX147E1BB5EC774364840680572D6B8018">
+			<Properties>
+				<Content name="LinkedSource"><null/></Content>
+				<ProtectedString name="Source"><![CDATA[local HttpService = game:GetService("HttpService")
+
+local Signal = require(script.Parent.Signal)
+
+local History = {}
+
+local KEY = "BlenderBridge_UploadHistory"
+local MAX_ENTRIES = 200
+local MAX_BYTES = 900 * 1024
+
+History.Entries = {}
+History.Changed = Signal.new()
+History.Bytes = 0
+
+local Plugin = nil
+
+--[[ Save/Load ]]
+local function Save()
+	local encoded = HttpService:JSONEncode(History.Entries)
+	while (#History.Entries > MAX_ENTRIES or #encoded > MAX_BYTES) and #History.Entries > 1 do
+		table.remove(History.Entries,1)
+		encoded = HttpService:JSONEncode(History.Entries)
+	end
+	History.Bytes = #encoded
+	if Plugin then
+		pcall(function()
+			Plugin:SetSetting(KEY,encoded)
+		end)
+	end
+	History.Changed:Fire()
+end
+
+function History.Init(p)
+	Plugin = p
+	local ok,raw = pcall(function()
+		return p:GetSetting(KEY)
+	end)
+	if ok and type(raw) == "string" then
+		local okDecode,data = pcall(HttpService.JSONDecode,HttpService,raw)
+		if okDecode and type(data) == "table" then
+			History.Entries = data
+			History.Bytes = #raw
+		end
+	end
+end
+
+function History.Add(entry)
+	table.insert(History.Entries,entry)
+	Save()
+end
+
+function History.Clear()
+	table.clear(History.Entries)
+	Save()
+end
+
+--[[ Formatting ]]
+local function Ordinal(n)
+	local last2,last = n % 100,n % 10
+	if last2 >= 11 and last2 <= 13 then
+		return n .. "th"
+	end
+	return n .. (if last == 1 then "st" elseif last == 2 then "nd" elseif last == 3 then "rd" else "th")
+end
+
+function History.When(t)
+	local d = os.date("*t",t)
+	local hour = d.hour % 12
+	if hour == 0 then
+		hour = 12
+	end
+	local text = string.format("%d:%02d %s on %s %s",hour,d.min,if d.hour < 12 then "AM" else "PM",os.date("%B",t),Ordinal(d.day))
+	if d.year ~= os.date("*t").year then
+		text ..= `, {d.year}`
+	end
+	return text
+end
+
+function History.Counts(entry)
+	local surfaces,meshes,models,anims = 0,0,0,0
+	for _,o in entry.objects or {} do
+		surfaces += o.surfaces or 0
+		meshes += #(o.meshes or {})
+		anims += #(o.animations or {})
+		models += 1
+	end
+	return surfaces,meshes,models,anims
+end
+
+local function Plural(n,word)
+	local suffix = if string.sub(word,-2) == "sh" then "es" else "s"
+	return `{n} {word}{if n == 1 then "" else suffix}`
+end
+
+function History.Title(entry)
+	local surfaces,meshes,_,anims = History.Counts(entry)
+	local sa = if surfaces == 1 then "1 SurfaceAppearance" else `{surfaces} SurfaceAppearances`
+	if anims > 0 then
+		return `{sa}, {Plural(meshes,"Mesh")} and {Plural(anims,"Animation")} at {History.When(entry.time)}`
+	end
+	return `{sa} and {Plural(meshes,"Mesh")} at {History.When(entry.time)}`
+end
+
+
+--[[ Script Export ]]
+local function IsIdent(s)
+	return string.match(s,"^[%a_][%w_]*$") ~= nil and not table.find({ "and","break","do","else","elseif","end","false","for","function","if","in","local","nil","not","or","repeat","return","then","true","until","while","continue" },s)
+end
+
+local function Key(s)
+	return if IsIdent(s) then s else string.format("[%q]",s)
+end
+
+local function Unique(used,name)
+	local out,n = name,1
+	while used[out] do
+		n += 1
+		out = `{name}_{n}`
+	end
+	used[out] = true
+	return out
+end
+
+local SLOT_ORDER = { "ColorMap","NormalMap","MetalnessMap","RoughnessMap","EmissiveMask" }
+
+function History.Source(entry)
+	local lines = {}
+	local function add(s)
+		table.insert(lines,s)
+	end
+	local surfaces,meshes,models,anims = History.Counts(entry)
+	add(`-- BlenderBridge upload at {History.When(entry.time)}{if entry.owner then " · " .. entry.owner else ""}`)
+	add(`-- {Plural(models,"model")}, {Plural(meshes,"mesh")}, {Plural(surfaces,"SurfaceAppearance")}{if anims > 0 then ", " .. Plural(anims,"animation") else ""}`)
+	add("return {")
+
+	add("\t-- Models (one per batched object; the comment lists the Blender objects using it)")
+	add("\tmodels = {")
+	local used = {}
+	for _,o in entry.objects do
+		local notes = {}
+		if o.count and o.count > 1 then
+			table.insert(notes,`{o.count} objects: {table.concat(o.names or {},", ")}`)
+		end
+		if o.replaced then
+			table.insert(notes,"new version")
+		end
+		local note = if #notes > 0 then " -- " .. table.concat(notes,"; ") else ""
+		add(`\t\t{Key(Unique(used,o.name))} = {o.model},{note}`)
+	end
+	add("\t},")
+
+	add("")
+	add("\t-- Mesh assets")
+	add("\tmeshes = {")
+	used = {}
+	for _,o in entry.objects do
+		for _,m in o.meshes or {} do
+			add(`\t\t{Key(Unique(used,m[1]))} = {m[2]},`)
+		end
+	end
+	add("\t},")
+
+	add("")
+	add("\t-- Image assets: object > material > map")
+	add("\timages = {")
+	used = {}
+	for _,o in entry.objects do
+		if o.images and #o.images > 0 then
+			add(`\t\t{Key(Unique(used,o.name))} = {"{"}`)
+			local byMat,order = {},{}
+			for _,img in o.images do
+				if not byMat[img[1]] then
+					byMat[img[1]] = {}
+					table.insert(order,img[1])
+				end
+				byMat[img[1]][img[2]] = img[3]
+			end
+			for _,mat in order do
+				add(`\t\t\t{Key(mat)} = {"{"}`)
+				for _,slot in SLOT_ORDER do
+					if byMat[mat][slot] then
+						add(`\t\t\t\t{slot} = {byMat[mat][slot]},`)
+					end
+				end
+				add("\t\t\t},")
+			end
+			add("\t\t},")
+		end
+	end
+	add("\t},")
+	if anims > 0 then
+		add("")
+		add("\t-- Animations: object > action (play with Animator:LoadAnimation)")
+		add("\tanimations = {")
+		used = {}
+		for _,o in entry.objects do
+			if o.animations and #o.animations > 0 then
+				add(`\t\t{Key(Unique(used,o.name))} = {"{"}`)
+				local inner = {}
+				for _,a in o.animations do
+					add(`\t\t\t{Key(Unique(inner,a[1]))} = {a[2]},`)
+				end
+				add("\t\t},")
+			end
+		end
+		add("\t},")
+	end
+	add("}")
+	return table.concat(lines,"\n") .. "\n"
+end
+
+function History.Open(entry)
+	local folder = game:GetService("ServerStorage"):FindFirstChild("BlenderBridgeUploads")
+	if not folder then
+		folder = Instance.new("Folder")
+		folder.Name = "BlenderBridgeUploads"
+		folder.Parent = game:GetService("ServerStorage")
+	end
+	local name = "Upload_" .. os.date("%Y-%m-%d_%H%M%S",entry.time)
+	local module = folder:FindFirstChild(name)
+	if not module then
+		module = Instance.new("ModuleScript")
+		module.Name = name
+		module.Parent = folder
+	end
+	module.Source = History.Source(entry)
+	if Plugin then
+		Plugin:OpenScript(module)
+	end
+	return module
+end
+
+return History
+]]></ProtectedString>
+				<string name="ScriptGuid">{1714428E-BBC4-4F5D-ABE1-07F000F8DBA0}</string>
+				<BinaryString name="AttributesSerialize"/>
+				<SecurityCapabilities name="Capabilities">0</SecurityCapabilities>
+				<bool name="DefinesCapabilities">false</bool>
+				<string name="Name">History</string>
+				<int64 name="SourceAssetId">-1</int64>
+				<SharedString name="Tags">yuZpQdnvvUBOTYh1jqZ2cA==</SharedString>
+			</Properties>
+		</Item>
+		<Item class="ModuleScript" referent="RBX385752ADC0374FA18E5730782DD325E9">
+			<Properties>
+				<Content name="LinkedSource"><null/></Content>
+				<ProtectedString name="Source"><![CDATA[local PNG = require(script.Parent.vendor.png)
+local JPEG = require(script.Parent.vendor.JPEG)
+local Scheduler = require(script.Parent.Scheduler)
+
+local ImageDecode = {}
+
+local function FromJpeg(data,w,h)
+	local img = JPEG.CreateJPEGfromString(buffer.tostring(data),false,false,true)
+	assert(img and img.ImageWidth == w and img.ImageHeight == h,"JPEG decode failed")
+	local out = buffer.create(w * h * 4)
+	local rows = img.ImageData
+	local o = 0
+	for y = 1,h do
+		for x = 1,w do
+			local px = rows[x][y]
+			buffer.writeu8(out,o,math.clamp(math.floor(px[1] + 0.5),0,255))
+			buffer.writeu8(out,o + 1,math.clamp(math.floor(px[2] + 0.5),0,255))
+			buffer.writeu8(out,o + 2,math.clamp(math.floor(px[3] + 0.5),0,255))
+			buffer.writeu8(out,o + 3,255)
+			o += 4
+		end
+		if y % 32 == 0 then
+			Scheduler.Step()
+		end
+	end
+	return out
+end
+
+function ImageDecode.Decode(enc,data,w,h)
+	if enc == "rgba" then
+		assert(buffer.len(data) == w * h * 4,"raw pixel size mismatch")
+		return data
+	elseif enc == "png" then
+		local img = PNG.decode(data)
+		assert(img.width == w and img.height == h,"PNG size mismatch")
+		return img.pixels
+	elseif enc == "jpg" then
+		return FromJpeg(data,w,h)
+	end
+	error("unknown texture encoding " .. tostring(enc))
+end
+
+return ImageDecode
+]]></ProtectedString>
+				<string name="ScriptGuid">{D87FFC7D-1497-47AD-98D9-7542480CA120}</string>
+				<BinaryString name="AttributesSerialize"/>
+				<SecurityCapabilities name="Capabilities">0</SecurityCapabilities>
+				<bool name="DefinesCapabilities">false</bool>
+				<string name="Name">ImageDecode</string>
+				<int64 name="SourceAssetId">-1</int64>
+				<SharedString name="Tags">yuZpQdnvvUBOTYh1jqZ2cA==</SharedString>
+			</Properties>
+		</Item>
+		<Item class="ModuleScript" referent="RBXB256D42C2AC14D898EEB4C54CFE535F4">
+			<Properties>
+				<Content name="LinkedSource"><null/></Content>
+				<ProtectedString name="Source"><![CDATA[return {
+	NAME = "Blender Bridge",
+	VERSION = "2.0-agent",
+	ICON = "rbxassetid://106310079359588",
+}
+]]></ProtectedString>
+				<string name="ScriptGuid">{0301E008-8CFF-478B-86B2-8374623C8529}</string>
+				<BinaryString name="AttributesSerialize"/>
+				<SecurityCapabilities name="Capabilities">0</SecurityCapabilities>
+				<bool name="DefinesCapabilities">false</bool>
+				<string name="Name">Info</string>
+				<int64 name="SourceAssetId">-1</int64>
+				<SharedString name="Tags">yuZpQdnvvUBOTYh1jqZ2cA==</SharedString>
+			</Properties>
+		</Item>
+		<Item class="ModuleScript" referent="RBX5F68734D39B54FC3BF754E795D39BE2F">
+			<Properties>
+				<Content name="LinkedSource"><null/></Content>
+				<ProtectedString name="Source"><![CDATA[local HttpService = game:GetService("HttpService")
+
+local Connection = require(script.Parent.Connection)
+local Settings = require(script.Parent.Settings)
+local Signal = require(script.Parent.Signal)
+
+local Instances = {}
+
+Instances.PORT_RANGE = 8
+
+
+Instances.List = {}
+Instances.Scanning = false
+Instances.Scanned = false
+Instances.Visible = false
+Instances.LastError = nil
+Instances.Changed = Signal.new()
+
+local LastScan = -math.huge
+
+local Blocked = nil
+
+--[[ Discovery ]]
+local function Probe(port)
+	local ok,res = pcall(function()
+		return HttpService:RequestAsync({ Url = `http://{Settings.Get("host")}:{port}/info`,Method = "GET" })
+	end)
+	if not ok then
+		local err = tostring(res)
+		local low = string.lower(err)
+		if not (string.find(low,"connect") or string.find(low,"timed out") or string.find(low,"timeout")) then
+			Blocked = err
+		end
+		return nil
+	end
+	if not res.Success then
+		return nil
+	end
+	local okJson,data = pcall(function()
+		return HttpService:JSONDecode(res.Body)
+	end)
+	if not okJson or type(data) ~= "table" or data.app ~= "blender" or data.bridge == nil then
+		return nil
+	end
+	return {
+		port = tonumber(data.port) or port,
+		instance = tostring(data.instance or ""),
+		file = tostring(data.file or "untitled.blend"),
+		path = tostring(data.path or ""),
+		version = tostring(data.version or "?"),
+		objects = tonumber(data.objects) or 0,
+		clients = tonumber(data.clients) or 0,
+	}
+end
+
+function Instances.Scan()
+	if Instances.Scanning then
+		return
+	end
+	Instances.Scanning = true
+	LastScan = os.clock()
+	Instances.Changed:Fire()
+	local base = Settings.Get("port")
+	Blocked = nil
+	local found = {}
+	local pending = Instances.PORT_RANGE
+	for i = 0,Instances.PORT_RANGE - 1 do
+		task.spawn(function()
+			found[i + 1] = Probe(base + i)
+			pending -= 1
+		end)
+	end
+	local started = os.clock()
+	while pending > 0 and os.clock() - started < 10 do
+		task.wait(0.05)
+	end
+	local list = {}
+	for i = 1,Instances.PORT_RANGE do
+		if found[i] then
+			table.insert(list,found[i])
+		end
+	end
+	Instances.List = list
+	Instances.LastError = if #list == 0 then Blocked else nil
+	Instances.Scanning = false
+	Instances.Scanned = true
+	LastScan = os.clock()
+	Instances.Changed:Fire()
+end
+
+function Instances.Refresh()
+	task.spawn(Instances.Scan)
+end
+
+--[[ Connecting ]]
+local function Match(instance,path)
+	if instance and instance ~= "" then
+		for _,info in Instances.List do
+			if info.instance == instance then
+				return info
+			end
+		end
+	end
+	if path and path ~= "" then
+		for _,info in Instances.List do
+			if info.path == path then
+				return info
+			end
+		end
+	end
+	return nil
+end
+
+local function TargetOf(info)
+	return { port = info.port,instance = info.instance,path = info.path,file = info.file }
+end
+
+function Instances.IsCurrent(info)
+	local t = Connection.Target
+	return t ~= nil and t.instance == info.instance and Connection.State ~= "Disconnected"
+end
+
+function Instances.ConnectTo(info)
+	Settings.Set("lastInstance",info.instance)
+	Settings.Set("lastPath",info.path)
+	if Instances.IsCurrent(info) and (Connection.State == "Connected" or Connection.State == "Connecting") then
+		return
+	end
+	if Connection.State ~= "Disconnected" then
+		Connection.Disconnect()
+	end
+	Connection.Connect(TargetOf(info))
+end
+
+function Instances.Connected(hello)
+	local t = Connection.Target
+	local port = tonumber(hello.port) or (if t then t.port else Settings.Get("port"))
+	Connection.Target = { port = port,instance = hello.instance,path = hello.path,file = hello.file }
+	if hello.instance then
+		Settings.Set("lastInstance",hello.instance)
+	end
+	if hello.path then
+		Settings.Set("lastPath",hello.path)
+	end
+end
+
+Connection.Resolve = function()
+	local t = Connection.Target
+	local found = if t then Match(t.instance,t.path) else nil
+	if not found and (not t or ((t.instance or "") == "" and (t.path or "") == "")) and #Instances.List == 1 then
+		found = Instances.List[1]
+	end
+	return if found then TargetOf(found) else nil
+end
+
+function Instances.Tick()
+	local waiting = Connection.IsWanted() and Connection.State ~= "Connected"
+	local every = if waiting then 3 elseif Connection.State == "Connected" then 8 else 4
+	if (waiting or Instances.Visible) and os.clock() - LastScan > every then
+		Instances.Refresh()
+	end
+end
+
+return Instances
+]]></ProtectedString>
+				<string name="ScriptGuid">{C5DD486F-BD5A-4255-A7BD-B481C6D4186F}</string>
+				<BinaryString name="AttributesSerialize"/>
+				<SecurityCapabilities name="Capabilities">0</SecurityCapabilities>
+				<bool name="DefinesCapabilities">false</bool>
+				<string name="Name">Instances</string>
+				<int64 name="SourceAssetId">-1</int64>
+				<SharedString name="Tags">yuZpQdnvvUBOTYh1jqZ2cA==</SharedString>
+			</Properties>
+		</Item>
+		<Item class="ModuleScript" referent="RBX4A870DBFADA84D7BAB06293037FB746A">
+			<Properties>
+				<Content name="LinkedSource"><null/></Content>
+				<ProtectedString name="Source"><![CDATA[local AssetService = game:GetService("AssetService")
+local Scheduler = require(script.Parent.Scheduler)
+
+local MeshBuilder = {}
+
+local ReadF32,ReadU16,ReadU8 = buffer.readf32,buffer.readu16,buffer.readu8
+
+-- Writes faces into an EditableMesh
+local function Fill(em,h,buf)
+	local nv,nn,nu,nc,nt = h.nv,h.nn,h.nu,h.nc,h.nt
+	local bones = h.bones
+	local skinBytes = if bones then nv * 8 else 0
+	local expected = nv * 12 + nn * 12 + nu * 8 + nc * 4 + nt * 6 * (if nc > 0 then 4 else 3) + skinBytes
+	assert(buffer.len(buf) == expected,`mesh payload size {buffer.len(buf)} ~= {expected}`)
+
+	local posOff = 0
+	local nrmOff = posOff + nv * 12
+	local uvOff = nrmOff + nn * 12
+	local colOff = uvOff + nu * 8
+	local tvOff = colOff + nc * 4
+	local tnOff = tvOff + nt * 6
+	local tuOff = tnOff + nt * 6
+	local tcOff = tuOff + nt * 6
+	local skinOff = tcOff + (if nc > 0 then nt * 6 else 0)
+
+	local vids = table.create(nv)
+	for i = 0,nv - 1 do
+		local o = posOff + i * 12
+		vids[i + 1] = em:AddVertex(Vector3.new(ReadF32(buf,o),ReadF32(buf,o + 4),ReadF32(buf,o + 8)))
+		if i % 4096 == 4095 then
+			Scheduler.Step()
+		end
+	end
+
+	local fids = table.create(nt)
+	for t = 0,nt - 1 do
+		local o = tvOff + t * 6
+		local ok,fid = pcall(em.AddTriangle,em,vids[ReadU16(buf,o) + 1],vids[ReadU16(buf,o + 2) + 1],vids[ReadU16(buf,o + 4) + 1])
+		fids[t + 1] = if ok then fid else false
+		if t % 2048 == 2047 then
+			Scheduler.Step()
+		end
+	end
+
+	local nids = table.create(nn)
+	for i = 0,nn - 1 do
+		local o = nrmOff + i * 12
+		nids[i + 1] = em:AddNormal(Vector3.new(ReadF32(buf,o),ReadF32(buf,o + 4),ReadF32(buf,o + 8)))
+	end
+	for t = 0,nt - 1 do
+		local fid = fids[t + 1]
+		if fid then
+			local o = tnOff + t * 6
+			em:SetFaceNormals(fid,{ nids[ReadU16(buf,o) + 1],nids[ReadU16(buf,o + 2) + 1],nids[ReadU16(buf,o + 4) + 1] })
+		end
+		if t % 2048 == 2047 then
+			Scheduler.Step()
+		end
+	end
+
+	local uids = table.create(nu)
+	for i = 0,nu - 1 do
+		local o = uvOff + i * 8
+		uids[i + 1] = em:AddUV(Vector2.new(ReadF32(buf,o),ReadF32(buf,o + 4)))
+	end
+	for t = 0,nt - 1 do
+		local fid = fids[t + 1]
+		if fid then
+			local o = tuOff + t * 6
+			em:SetFaceUVs(fid,{ uids[ReadU16(buf,o) + 1],uids[ReadU16(buf,o + 2) + 1],uids[ReadU16(buf,o + 4) + 1] })
+		end
+		if t % 2048 == 2047 then
+			Scheduler.Step()
+		end
+	end
+
+	if nc > 0 then
+		local cids = table.create(nc)
+		for i = 0,nc - 1 do
+			local o = colOff + i * 4
+			cids[i + 1] = em:AddColor(Color3.fromRGB(ReadU8(buf,o),ReadU8(buf,o + 1),ReadU8(buf,o + 2)),ReadU8(buf,o + 3) / 255)
+		end
+		for t = 0,nt - 1 do
+			local fid = fids[t + 1]
+			if fid then
+				local o = tcOff + t * 6
+				em:SetFaceColors(fid,{ cids[ReadU16(buf,o) + 1],cids[ReadU16(buf,o + 2) + 1],cids[ReadU16(buf,o + 4) + 1] })
+			end
+			if t % 2048 == 2047 then
+				Scheduler.Step()
+			end
+		end
+	end
+
+	em:RemoveUnused()
+
+	if bones then
+		local boneIds = table.create(#bones)
+		for i,b in bones do
+			local cf = CFrame.new(b[3],b[4],b[5],b[6],b[7],b[8],b[9],b[10],b[11],b[12],b[13],b[14])
+			local parent = b[2]
+			boneIds[i] = em:AddBone({
+				Name = b[1],
+				CFrame = cf,
+				ParentId = if parent >= 0 then boneIds[parent + 1] else nil,
+				Virtual = false,
+			})
+		end
+		local wOff = skinOff + nv * 4
+		for i = 0,nv - 1 do
+			local ids,weights = {},{}
+			for j = 0,3 do
+				local w = ReadU8(buf,wOff + i * 4 + j)
+				if w > 0 then
+					table.insert(ids,boneIds[ReadU8(buf,skinOff + i * 4 + j) + 1])
+					table.insert(weights,w / 255)
+				end
+			end
+			if #ids > 0 then
+				pcall(function()
+					em:SetVertexBones(vids[i + 1],ids)
+					em:SetVertexBoneWeights(vids[i + 1],weights)
+				end)
+			end
+			if i % 4096 == 4095 then
+				Scheduler.Step()
+			end
+		end
+	end
+end
+
+function MeshBuilder.Build(h,buf)
+	local em = AssetService:CreateEditableMesh()
+	assert(em,"EditableMesh budget exceeded")
+	local ok,err = pcall(function()
+		Fill(em,h,buf)
+	end)
+	if not ok then
+		em:Destroy()
+		error(err,0)
+	end
+	return em
+end
+
+return MeshBuilder
+]]></ProtectedString>
+				<string name="ScriptGuid">{C8865207-ED8E-4F60-97AF-6427CA217FC3}</string>
+				<BinaryString name="AttributesSerialize"/>
+				<SecurityCapabilities name="Capabilities">0</SecurityCapabilities>
+				<bool name="DefinesCapabilities">false</bool>
+				<string name="Name">MeshBuilder</string>
+				<int64 name="SourceAssetId">-1</int64>
+				<SharedString name="Tags">yuZpQdnvvUBOTYh1jqZ2cA==</SharedString>
+			</Properties>
+		</Item>
+		<Item class="ModuleScript" referent="RBX86A6E9D3DFF84EBEA513AA6DADFB4672">
+			<Properties>
+				<Content name="LinkedSource"><null/></Content>
+				<ProtectedString name="Source"><![CDATA[local AnimationClipProvider = game:GetService("AnimationClipProvider")
+local RunService = game:GetService("RunService")
+
+local Scene = require(script.Parent.Scene)
+local Settings = require(script.Parent.Settings)
+local Signal = require(script.Parent.Signal)
+local Store = require(script.Parent.Store)
+
+local Rigs = {}
+
+Rigs.Changed = Signal.new()
+
+
+local Playing = {}
+local ClipIds = {}
+local Stepper = nil
+
+local ReadF32 = buffer.readf32
+
+--[[ Keyframes ]]
+function Rigs.Sequence(anim,hostName,k)
+	local h = anim.header
+	local n,nb = h.n,h.nb
+	local names,parents = h.bones,h.parents
+	local ks = Instance.new("KeyframeSequence")
+	ks.Name = h.name
+	ks.Loop = h.loop == true
+	ks.Priority = Enum.AnimationPriority.Action
+	local fps = if (h.fps or 0) > 0 then h.fps else 30
+	for f = 0,n - 1 do
+		local kf = Instance.new("Keyframe")
+		kf.Time = f / fps
+		local root = Instance.new("Pose")
+		root.Name = hostName
+		root.Weight = 0
+		root.Parent = kf
+		local poses = table.create(nb)
+		for b = 0,nb - 1 do
+			local o = (f * nb + b) * 28
+			local pose = Instance.new("Pose")
+			pose.Name = names[b + 1]
+			pose.EasingStyle = Enum.PoseEasingStyle.Linear
+			pose.CFrame = CFrame.new(
+				ReadF32(anim.data,o) * k,
+				ReadF32(anim.data,o + 4) * k,
+				ReadF32(anim.data,o + 8) * k,
+				ReadF32(anim.data,o + 12),
+				ReadF32(anim.data,o + 16),
+				ReadF32(anim.data,o + 20),
+				ReadF32(anim.data,o + 24)
+			)
+			poses[b + 1] = pose
+		end
+		for b = 1,nb do
+			local parent = parents[b]
+			poses[b].Parent = if parent >= 0 then poses[parent + 1] else root
+		end
+		kf.Parent = ks
+	end
+	return ks
+end
+
+--[[ Playback ]]
+local function ClipId(key,hostName)
+	local anim = Store.Anim[key]
+	if not anim then
+		return nil
+	end
+	local k = Settings.Get("scale")
+	local cacheKey = `{key}|{hostName}|{k}`
+	if not ClipIds[cacheKey] then
+		local ok,id = pcall(function()
+			return AnimationClipProvider:RegisterAnimationClip(Rigs.Sequence(anim,hostName,k))
+		end)
+		if not ok then
+			warn("[BlenderBridge] Couldn't prepare animation preview: " .. tostring(id))
+			return nil
+		end
+		ClipIds[cacheKey] = id
+	end
+	return ClipIds[cacheKey]
+end
+
+local function AnimatorFor(item)
+	local controller = item.model:FindFirstChildOfClass("AnimationController")
+	if not controller then
+		controller = Instance.new("AnimationController")
+		controller.Parent = item.model
+	end
+	local animator = controller:FindFirstChildOfClass("Animator")
+	if not animator then
+		animator = Instance.new("Animator")
+		animator.Parent = controller
+	end
+	return animator
+end
+
+local function Step(dt)
+	for id,p in table.clone(Playing) do
+		if not p.animator.Parent or not Scene.Items[id] then
+			Playing[id] = nil
+			Scene.PoseLocked[id] = nil
+		else
+			p.animator:StepAnimations(dt)
+		end
+	end
+	if not next(Playing) and Stepper then
+		Stepper:Disconnect()
+		Stepper = nil
+	end
+end
+
+function Rigs.IsPlaying(id)
+	local p = Playing[id]
+	return p and p.key
+end
+
+function Rigs.Stop(id)
+	local p = Playing[id]
+	if not p then
+		return
+	end
+	Playing[id] = nil
+	pcall(function()
+		p.track:Stop(0)
+		p.animator:StepAnimations(0)
+	end)
+	Scene.PoseLocked[id] = nil
+	Scene.ResetPose(id)
+	Scene.ApplyPose(id)
+	Rigs.Changed:Fire()
+end
+
+function Rigs.Play(id,key)
+	local item = Scene.Items[id]
+	if not item or not item.bones or not item.parts[1] then
+		return false,"Rig isn't built yet"
+	end
+	Rigs.Stop(id)
+	local animId = ClipId(key,item.parts[1].Name)
+	if not animId then
+		return false,"Animation hasn't arrived from Blender yet"
+	end
+	local animator = AnimatorFor(item)
+	local anim = Instance.new("Animation")
+	anim.AnimationId = animId
+	local ok,track = pcall(animator.LoadAnimation,animator,anim)
+	if not ok then
+		return false,tostring(track)
+	end
+	track.Looped = true
+	Scene.PoseLocked[id] = true
+	Scene.ResetPose(id)
+	track:Play(0)
+	Playing[id] = { key = key,track = track,animator = animator }
+	if not Stepper then
+		Stepper = RunService.Heartbeat:Connect(Step)
+	end
+	Rigs.Changed:Fire()
+	return true,nil
+end
+
+function Rigs.StopAll()
+	for id in table.clone(Playing) do
+		Rigs.Stop(id)
+	end
+end
+
+function Rigs.Invalidate()
+	table.clear(ClipIds)
+	for id,p in table.clone(Playing) do
+		Rigs.Play(id,p.key)
+	end
+end
+
+return Rigs
+]]></ProtectedString>
+				<string name="ScriptGuid">{431BF3DD-F50D-4D16-9F66-9335EAA8AC75}</string>
+				<BinaryString name="AttributesSerialize"/>
+				<SecurityCapabilities name="Capabilities">0</SecurityCapabilities>
+				<bool name="DefinesCapabilities">false</bool>
+				<string name="Name">Rigs</string>
+				<int64 name="SourceAssetId">-1</int64>
+				<SharedString name="Tags">yuZpQdnvvUBOTYh1jqZ2cA==</SharedString>
+			</Properties>
+		</Item>
+		<Item class="ModuleScript" referent="RBX7EA475F0F1954BEFAAF12501EE2DB73F">
+			<Properties>
+				<Content name="LinkedSource"><null/></Content>
+				<ProtectedString name="Source"><![CDATA[local Settings = require(script.Parent.Settings)
+local Store = require(script.Parent.Store)
+
+local Scene = {}
+
+
+Scene.Items = {}
+Scene.Desired = {}
+Scene.Pending = {}
+Scene.Poses = {}
+Scene.PoseLocked = {}
+Scene.WarnedSize = false
+
+local Root = nil
+local Groups = {}
+
+local ROOT_NAME = "BlenderBridge"
+
+function Scene.Root()
+	if Root and Root.Parent == workspace then
+		return Root
+	end
+	local existing = workspace:FindFirstChild(ROOT_NAME)
+	if existing and existing:IsA("Folder") and existing:GetAttribute("BlenderBridgePreview") then
+		existing:Destroy()
+	end
+	local f = Instance.new("Folder")
+	f.Name = ROOT_NAME
+	f.Archivable = false
+	f:SetAttribute("BlenderBridgePreview",true)
+	f.Parent = workspace
+	Root = f
+	table.clear(Groups)
+	return f
+end
+
+--[[ Styling ]]
+local function ParentFor(collection)
+	local r = Scene.Root()
+	if not Settings.Get("groupByCollection") or collection == "" then
+		return r
+	end
+	local g = Groups[collection]
+	if g and g.Parent == r then
+		return g
+	end
+	g = Instance.new("Folder")
+	g.Name = collection
+	g.Parent = r
+	Groups[collection] = g
+	return g
+end
+
+local function DoubleSided(matKey)
+	local mode = Settings.Get("doubleSided")
+	if mode == "Always" then
+		return true
+	elseif mode == "From Blender" then
+		local m = Store.Mat[matKey]
+		return m ~= nil and m.desc.cull == false
+	end
+	return false
+end
+
+local function StyleSurface(part,matKey)
+	local old = part:FindFirstChildOfClass("SurfaceAppearance")
+	if old then
+		old:Destroy()
+	end
+	local m = Store.Mat[matKey]
+	local sa,hasColor = Store.Surface(matKey)
+	if sa then
+		sa.Parent = part
+	end
+	-- Roblox only blends SurfaceAppearance alpha smoothly once the part is slightly transparent
+	part.Transparency = if sa and m and m.desc.blend then 0.02 else 0
+	if not hasColor and m and m.desc.avg then
+		local c = m.desc.avg
+		part.Color = Color3.fromRGB(c[1],c[2],c[3])
+	else
+		part.Color = Color3.new(1,1,1)
+	end
+	part.DoubleSided = DoubleSided(matKey)
+	if m then
+		part.Name = m.desc.name or "Part"
+	end
+end
+
+local function StyleBody(part)
+	part.Anchored = true
+	part.CanCollide = false
+	part.CanTouch = false
+	local locked = Settings.Get("lockedObjects") == true
+	part.CanQuery = not locked
+	part.Locked = locked
+	part.CastShadow = Settings.Get("castShadow")
+	part.Material = Enum.Material.SmoothPlastic
+end
+
+local function UsesGreybox(d)
+	return d.gb ~= nil and Settings.Get("greyboxParts") == true
+end
+
+Scene.UsesGreybox = UsesGreybox
+
+local function GreyboxFrame(d)
+	local k = Settings.Get("scale")
+	local off = Settings.Offset()
+	local g = d.gb
+	local p,r,s = g.p,g.r,g.s
+	local cf = CFrame.new(p[1] * k + off.X,p[2] * k + off.Y,p[3] * k + off.Z,r[1],r[2],r[3],r[4],r[5],r[6],r[7],r[8],r[9])
+	return cf,Vector3.new(s[1],s[2],s[3]) * k
+end
+
+local ScheduleLabels
+local PlaceLabel
+
+--[[ Layout ]]
+local function Near(a,b)
+	return (a.Position - b.Position).Magnitude < 1e-3
+		and a.LookVector:Dot(b.LookVector) > 0.99999
+		and a.UpVector:Dot(b.UpVector) > 0.99999
+end
+
+local function LayoutGreybox(item,d)
+	local cf,size = GreyboxFrame(d)
+	if item.placed and item.pivot then
+		cf = item.pivot
+	end
+	if item.follow then
+		cf = item.follow
+	end
+	local part = item.parts[1]
+	local c = d.gb.c
+	item.laying = true
+	part.Size = Vector3.new(math.max(size.X,0.001),math.max(size.Y,0.001),math.max(size.Z,0.001))
+	part.Color = Color3.fromRGB(c[1],c[2],c[3])
+	part.Name = d.n
+	item.expected[1] = cf
+	if not Near(part.CFrame,cf) then
+		part.CFrame = cf
+	end
+	item.laying = false
+	item.pivot = cf
+	item.model.WorldPivot = cf
+	if item.label then
+		PlaceLabel(item)
+	end
+end
+
+local function Layout(item,d)
+	if item.greybox then
+		LayoutGreybox(item,d)
+		return
+	end
+	local k = Settings.Get("scale")
+	local off = Settings.Offset()
+	local p,r,s = d.p,d.r,d.s
+	local cf = CFrame.new(p[1] * k + off.X,p[2] * k + off.Y,p[3] * k + off.Z,r[1],r[2],r[3],r[4],r[5],r[6],r[7],r[8],r[9])
+	if item.placed and item.pivot then
+		cf = item.pivot
+	end
+	if item.follow then
+		cf = item.follow
+	end
+	local scale = Vector3.new(s[1],s[2],s[3]) * k
+	local sizes = table.create(#item.parts)
+	for i,part in item.parts do
+		local mesh = Store.Mesh[item.partMesh[i]]
+		local base = if mesh and mesh.template then mesh.template.MeshSize else part.MeshSize
+		local box = d.pp and d.pp[item.partIndex[i]] or { 0,0,0,1,1,1 }
+		sizes[i] = base * Vector3.new(box[4],box[5],box[6]) * scale
+		item.expected[i] = cf * CFrame.new(Vector3.new(box[1],box[2],box[3]) * scale)
+	end
+	item.laying = true
+	for i,part in item.parts do
+		local size = sizes[i]
+		if (size.X > 2048 or size.Y > 2048 or size.Z > 2048) and not Scene.WarnedSize then
+			Scene.WarnedSize = true
+			warn("[BlenderBridge] A part is larger than 2048 studs and will be clamped; lower the Scale")
+		end
+		part.Size = Vector3.new(math.max(size.X,0.001),math.max(size.Y,0.001),math.max(size.Z,0.001))
+		if not Near(part.CFrame,item.expected[i]) then
+			part.CFrame = item.expected[i]
+		end
+	end
+	item.laying = false
+	item.pivot = cf
+	item.model.WorldPivot = cf
+	if item.bones then
+		Scene.PlaceBones(item)
+	end
+	if item.label then
+		PlaceLabel(item)
+	end
+end
+
+local HandlingMove = false
+local function OnMoved(item,part)
+	if HandlingMove or Settings.Get("lockedObjects") then
+		return
+	end
+	local i = table.find(item.parts,part)
+	local expected = i and item.expected[i]
+	if item.laying or not expected or not item.pivot or Near(part.CFrame,expected) then
+		return
+	end
+	local offset = item.pivot:ToObjectSpace(expected)
+	item.pivot = part.CFrame * offset:Inverse()
+	if not item.placed then
+		item.placed = true
+		ScheduleLabels()
+	end
+	local d = Scene.Desired[item.id]
+	if d then
+		HandlingMove = true
+		local ok,err = pcall(Layout,item,d)
+		HandlingMove = false
+		if not ok then
+			warn("[BlenderBridge] " .. tostring(err))
+		end
+	end
+end
+
+local function Watch(item,part)
+	if item.watched[part] then
+		return
+	end
+	item.watched[part] = true
+	part:GetPropertyChangedSignal("CFrame"):Connect(function()
+		OnMoved(item,part)
+	end)
+end
+
+
+--[[ Bones ]]
+local function BoneFrames(bones)
+	local out = table.create(#bones)
+	for i,b in bones do
+		out[i] = CFrame.new(b[3],b[4],b[5],b[6],b[7],b[8],b[9],b[10],b[11],b[12],b[13],b[14])
+	end
+	return out
+end
+
+function Scene.PlaceBones(item)
+	local mesh = item.skeleton and Store.Mesh[item.skeleton]
+	local header = mesh and mesh.bones
+	if not header or not item.bones then
+		return
+	end
+	local k = Settings.Get("scale")
+	local frames = BoneFrames(header)
+	for i,b in header do
+		local parent = b[2]
+		local rel = if parent >= 0 then frames[parent + 1]:ToObjectSpace(frames[i]) else frames[i]
+		item.bones[i].CFrame = CFrame.new(rel.Position * k) * rel.Rotation
+	end
+	Scene.ApplyPose(item.id)
+end
+
+function Scene.ApplyPose(id)
+	local item = Scene.Items[id]
+	local T = Scene.Poses[id]
+	if not item or not item.bones or not T or Scene.PoseLocked[id] then
+		return
+	end
+	local k = Settings.Get("scale")
+	for i,bone in item.bones do
+		local o = (i - 1) * 7
+		if T[o + 7] == nil then
+			break
+		end
+		bone.Transform = CFrame.new(T[o + 1] * k,T[o + 2] * k,T[o + 3] * k,T[o + 4],T[o + 5],T[o + 6],T[o + 7])
+	end
+end
+
+function Scene.SetPose(id,T)
+	Scene.Poses[id] = T
+	Scene.ApplyPose(id)
+end
+
+function Scene.ResetPose(id)
+	local item = Scene.Items[id]
+	if item and item.bones then
+		for _,bone in item.bones do
+			bone.Transform = CFrame.identity
+		end
+	end
+end
+
+local function EnsureSkeleton(item)
+	local host = item.parts[1]
+	local meshKey = item.partMesh[1]
+	local mesh = host and Store.Mesh[meshKey]
+	local header = mesh and mesh.bones
+	if not header then
+		if item.bones then
+			for _,b in item.bones do
+				b:Destroy()
+			end
+			item.bones,item.skeleton = nil,nil
+		end
+		return
+	end
+	if item.skeleton == meshKey and item.bones and item.bones[1] and item.bones[1].Parent then
+		return
+	end
+	if item.bones then
+		for _,b in item.bones do
+			b:Destroy()
+		end
+	end
+	local bones = table.create(#header)
+	for i,b in header do
+		local bone = Instance.new("Bone")
+		bone.Name = b[1]
+		bones[i] = bone
+	end
+	for i,b in header do
+		local parent = b[2]
+		bones[i].Parent = if parent >= 0 then bones[parent + 1] else host
+	end
+	item.bones,item.skeleton = bones,meshKey
+	for i = 2,#item.parts do
+		local part = item.parts[i]
+		if not part:FindFirstChild("BlenderBridgeSkin") then
+			local weld = Instance.new("WeldConstraint")
+			weld.Name = "BlenderBridgeSkin"
+			weld.Part0 = host
+			weld.Part1 = part
+			weld.Parent = part
+		end
+	end
+	Scene.PlaceBones(item)
+end
+
+local function DropParts(item)
+	for _,part in item.parts do
+		item.watched[part] = nil
+		part:Destroy()
+	end
+	if item.asset then
+		Store.Release("asset",item.asset)
+	end
+	item.asset = nil
+	item.parts,item.partMesh,item.partMat,item.partIndex = {},{},{},{}
+	item.pivot,item.placed = nil,false
+	table.clear(item.expected)
+end
+
+--[[ Items ]]
+function Scene.Apply(id)
+	local d = Scene.Desired[id]
+	if not d then
+		Scene.Pending[id] = nil
+		return nil
+	end
+	local box = UsesGreybox(d)
+	if not box then
+		local missing = Store.Missing(d.a)
+		if next(missing) then
+			Scene.Pending[id] = true
+			return missing
+		end
+	end
+	Scene.Pending[id] = nil
+	local item = Scene.Items[id]
+	if not item then
+		local model = Instance.new("Model")
+		model.Name = d.n
+		item = {
+			id = id,
+			model = model,
+			asset = nil,
+			parts = {},
+			partMesh = {},
+			partMat = {},
+			partIndex = {},
+			collection = d.c or "",
+			expected = {},
+			pivot = nil,
+			placed = false,
+			watched = {},
+			label = nil,
+		}
+		Scene.Items[id] = item
+	end
+	if box then
+		if not item.greybox then
+			DropParts(item)
+			item.greybox = true
+			local part = Instance.new("Part")
+			part.TopSurface = Enum.SurfaceType.Smooth
+			part.BottomSurface = Enum.SurfaceType.Smooth
+			StyleBody(part)
+			part.Parent = item.model
+			item.parts = { part }
+			ScheduleLabels()
+		end
+	elseif item.greybox or item.asset ~= d.a then
+		if item.greybox then
+			DropParts(item)
+			item.greybox = false
+		end
+		local asset = Store.Asset[d.a]
+		local newParts,newMesh,newMat,newIndex = {},{},{},{}
+		local reuse = {}
+		for i,part in item.parts do
+			local key = item.partMesh[i]
+			reuse[key] = reuse[key] or {}
+			table.insert(reuse[key],part)
+		end
+		local reusedMat = {}
+		for i,part in item.parts do
+			reusedMat[part] = item.partMat[i]
+		end
+		for index,pr in asset.parts do
+			local meshKey,matKey = pr[1],pr[2]
+			local mesh = Store.Mesh[meshKey]
+			if mesh and mesh.template then
+				local pool = reuse[meshKey]
+				local part = pool and table.remove(pool,1)
+				if not part then
+					part = mesh.template:Clone()
+					StyleBody(part)
+				end
+				if reusedMat[part] ~= matKey then
+					StyleSurface(part,matKey)
+				end
+				table.insert(newParts,part)
+				table.insert(newMesh,meshKey)
+				table.insert(newMat,matKey)
+				table.insert(newIndex,index)
+			end
+		end
+		for _,pool in reuse do
+			for _,part in pool do
+				item.watched[part] = nil
+				part:Destroy()
+			end
+		end
+		if item.asset then
+			Store.Release("asset",item.asset)
+		end
+		Store.Retain("asset",d.a)
+		item.asset = d.a
+		item.parts,item.partMesh,item.partMat,item.partIndex = newParts,newMesh,newMat,newIndex
+		table.clear(item.expected)
+		for _,part in newParts do
+			part.Parent = item.model
+			local old = part:FindFirstChild("BlenderBridgeSkin")
+			if old then
+				old:Destroy()
+			end
+		end
+		item.skeleton = nil
+		ScheduleLabels()
+	end
+	local wanted = if d.rig and d.rig.an then d.rig.an else {}
+	for _,key in wanted do
+		Store.Retain("anim",key)
+	end
+	for _,key in item.anims or {} do
+		Store.Release("anim",key)
+	end
+	item.anims = if #wanted > 0 then table.clone(wanted) else nil
+	item.model.Name = d.n
+	item.collection = d.c or ""
+	EnsureSkeleton(item)
+	Layout(item,d)
+	item.shown = d
+	for _,part in item.parts do
+		Watch(item,part)
+	end
+	local parent = ParentFor(item.collection)
+	if item.model.Parent ~= parent then
+		item.model.Parent = parent
+		ScheduleLabels()
+	end
+	return nil
+end
+
+function Scene.TryTransform(id)
+	local d = Scene.Desired[id]
+	local item = Scene.Items[id]
+	local same = d and item and (if item.greybox then UsesGreybox(d) else (item.asset == d.a and not UsesGreybox(d)))
+	if same and not Scene.Pending[id] then
+		Layout(item,d)
+		item.model.Name = d.n
+		return true
+	end
+	-- Still waiting on a new mesh: the version on screen keeps following moves meanwhile
+	if d and item and item.shown and not item.greybox and #item.parts > 0 then
+		local stand = table.clone(item.shown)
+		stand.p,stand.r,stand.s,stand.n = d.p,d.r,d.s,d.n
+		Layout(item,stand)
+	end
+	return false
+end
+
+-- Forces the next Apply to rebuild every part (used after failed meshes/textures are retried)
+function Scene.Invalidate(id)
+	local item = Scene.Items[id]
+	if item and item.asset and not item.greybox then
+		Store.Release("asset",item.asset)
+		item.asset = nil
+	end
+end
+
+function Scene.Remove(id)
+	Scene.Desired[id] = nil
+	Scene.Pending[id] = nil
+	Scene.Poses[id] = nil
+	Scene.PoseLocked[id] = nil
+	local item = Scene.Items[id]
+	if item then
+		Scene.Items[id] = nil
+		if item.asset then
+			Store.Release("asset",item.asset)
+		end
+		for _,key in item.anims or {} do
+			Store.Release("anim",key)
+		end
+		item.model:Destroy()
+		ScheduleLabels()
+	end
+end
+
+function Scene.Relayout()
+	for id,item in Scene.Items do
+		local d = Scene.Desired[id]
+		if d then
+			Layout(item,d)
+		end
+	end
+end
+
+function Scene.Follow(id,cf)
+	local item = Scene.Items[id]
+	local d = Scene.Desired[id]
+	if item then
+		item.follow = cf
+		if d then
+			Layout(item,d)
+		end
+	end
+end
+
+function Scene.ApplyLocking()
+	if Settings.Get("lockedObjects") then
+		for _,item in Scene.Items do
+			item.placed = false
+		end
+	end
+	Scene.Restyle()
+	Scene.Relayout()
+	ScheduleLabels()
+end
+
+function Scene.Restyle()
+	for _,item in Scene.Items do
+		for i,part in item.parts do
+			StyleBody(part)
+			if part:IsA("MeshPart") then
+				part.DoubleSided = DoubleSided(item.partMat[i])
+			end
+		end
+	end
+end
+
+function Scene.Regroup()
+	for _,item in Scene.Items do
+		item.model.Parent = ParentFor(item.collection)
+	end
+	for name,g in table.clone(Groups) do
+		if #g:GetChildren() == 0 then
+			g:Destroy()
+			Groups[name] = nil
+		end
+	end
+end
+
+function Scene.Clear()
+	for id in table.clone(Scene.Items) do
+		Scene.Remove(id)
+	end
+	table.clear(Scene.Desired)
+	table.clear(Scene.Pending)
+	table.clear(Scene.Poses)
+	table.clear(Scene.PoseLocked)
+	if Root then
+		Root:Destroy()
+		Root = nil
+	end
+	table.clear(Groups)
+end
+
+function Scene.Count()
+	local n,tris = 0,0
+	for _,item in Scene.Items do
+		n += 1
+		for _,key in item.partMesh do
+			local m = Store.Mesh[key]
+			if m then
+				tris += m.tris
+			end
+		end
+	end
+	return n,tris
+end
+
+
+local LABEL_NAME = "BlenderBridgeLabel"
+local LabelsScheduled = false
+
+--[[ Labels ]]
+local function LabelText(batch)
+	return if batch > 1 then "(linked)" else ""
+end
+
+local function MakeLabel()
+	local gui = Instance.new("BillboardGui")
+	gui.Name = LABEL_NAME
+	gui.Size = UDim2.fromOffset(240,48)
+	gui.SizeOffset = Vector2.new(0,0.5)
+	gui.LightInfluence = 0
+	gui.MaxDistance = 140
+	gui.ResetOnSpawn = false
+	gui.ClipsDescendants = false
+	local pill = Instance.new("Frame")
+	pill.Name = "Pill"
+	pill.AnchorPoint = Vector2.new(0.5,1)
+	pill.Position = UDim2.fromScale(0.5,1)
+	pill.AutomaticSize = Enum.AutomaticSize.XY
+	pill.Size = UDim2.new()
+	pill.BackgroundColor3 = Color3.fromRGB(18,20,24)
+	pill.BackgroundTransparency = 0.3
+	pill.BorderSizePixel = 0
+	pill.Parent = gui
+	local corner = Instance.new("UICorner")
+	corner.CornerRadius = UDim.new(0,5)
+	corner.Parent = pill
+	local pad = Instance.new("UIPadding")
+	pad.PaddingLeft,pad.PaddingRight = UDim.new(0,9),UDim.new(0,9)
+	pad.PaddingTop,pad.PaddingBottom = UDim.new(0,4),UDim.new(0,5)
+	pad.Parent = pill
+	local list = Instance.new("UIListLayout")
+	list.HorizontalAlignment = Enum.HorizontalAlignment.Center
+	list.SortOrder = Enum.SortOrder.LayoutOrder
+	list.Padding = UDim.new(0,1)
+	list.Parent = pill
+	for i,props in { { "Title",12,Enum.FontWeight.SemiBold,Color3.fromRGB(240,242,245) },{ "Info",10,Enum.FontWeight.Medium,Color3.fromRGB(190,198,210) } } do
+		local t = Instance.new("TextLabel")
+		t.Name = props[1]
+		t.LayoutOrder = i
+		t.BackgroundTransparency = 1
+		t.AutomaticSize = Enum.AutomaticSize.XY
+		t.Size = UDim2.new()
+		t.FontFace = Font.new("rbxasset://fonts/families/GothamSSm.json",props[3])
+		t.TextSize = props[2]
+		t.TextColor3 = props[4]
+		t.Parent = pill
+	end
+	return gui
+end
+
+PlaceLabel = function(item)
+	local gui = item.label
+	local best,bestSize = nil,-1
+	for _,part in item.parts do
+		local m = part.Size.Magnitude
+		if m > bestSize then
+			best,bestSize = part,m
+		end
+	end
+	gui.Adornee = best
+	if best then
+		local cf,sz = best.CFrame,best.Size
+		local halfUp = 0.5 * (math.abs(cf.XVector.Y) * sz.X + math.abs(cf.YVector.Y) * sz.Y + math.abs(cf.ZVector.Y) * sz.Z)
+		gui.StudsOffsetWorldSpace = Vector3.new(0,halfUp + 0.15,0)
+	end
+end
+
+local function RefreshLabels()
+	LabelsScheduled = false
+	local show = Settings.Get("labels") == true
+	local batch = {}
+	if show then
+		for _,item in Scene.Items do
+			if item.asset then
+				batch[item.asset] = (batch[item.asset] or 0) + 1
+			end
+		end
+	end
+	for _,item in Scene.Items do
+		if not show or #item.parts == 0 then
+			if item.label then
+				item.label:Destroy()
+				item.label = nil
+			end
+		else
+			if not item.label then
+				item.label = MakeLabel()
+			end
+			local gui = item.label
+			local pill = gui:FindFirstChild("Pill")
+			local d = Scene.Desired[item.id]
+			pill.Title.Text = if d then d.n else item.model.Name
+			local info = LabelText(batch[item.asset] or 1)
+			pill.Info.Text = info
+			pill.Info.Visible = info ~= ""
+			PlaceLabel(item)
+			gui.Parent = item.model
+		end
+	end
+end
+
+ScheduleLabels = function()
+	if not LabelsScheduled then
+		LabelsScheduled = true
+		task.defer(RefreshLabels)
+	end
+end
+
+Scene.RefreshLabels = ScheduleLabels
+
+function Scene.Bounds()
+	local minV,maxV = Vector3.one * math.huge,-Vector3.one * math.huge
+	local found = false
+	for _,item in Scene.Items do
+		for _,part in item.parts do
+			local half = part.Size.Magnitude
+			minV = minV:Min(part.Position - Vector3.one * half)
+			maxV = maxV:Max(part.Position + Vector3.one * half)
+			found = true
+		end
+	end
+	if not found then
+		return nil,0
+	end
+	return (minV + maxV) / 2,(maxV - minV).Magnitude
+end
+
+return Scene
+]]></ProtectedString>
+				<string name="ScriptGuid">{4E3F4232-5A67-4BF0-9AFE-2A5AEE502AB3}</string>
+				<BinaryString name="AttributesSerialize"/>
+				<SecurityCapabilities name="Capabilities">0</SecurityCapabilities>
+				<bool name="DefinesCapabilities">false</bool>
+				<string name="Name">Scene</string>
+				<int64 name="SourceAssetId">-1</int64>
+				<SharedString name="Tags">yuZpQdnvvUBOTYh1jqZ2cA==</SharedString>
+			</Properties>
+		</Item>
+		<Item class="ModuleScript" referent="RBX74C031608A5D42588EC582B7BC05583C">
+			<Properties>
+				<Content name="LinkedSource"><null/></Content>
+				<ProtectedString name="Source"><![CDATA[local RunService = game:GetService("RunService")
+local Settings = require(script.Parent.Settings)
+
+local Scheduler = {}
+
+local FrameStart = os.clock()
+
+RunService.Heartbeat:Connect(function()
+	FrameStart = os.clock()
+end)
+
+function Scheduler.Step()
+	if os.clock() - FrameStart > (Settings.Get("budgetMs")) / 1000 then
+		RunService.Heartbeat:Wait()
+	end
+end
+
+return Scheduler
+]]></ProtectedString>
+				<string name="ScriptGuid">{4DF3DD86-BD8F-4566-B56D-F6128562C582}</string>
+				<BinaryString name="AttributesSerialize"/>
+				<SecurityCapabilities name="Capabilities">0</SecurityCapabilities>
+				<bool name="DefinesCapabilities">false</bool>
+				<string name="Name">Scheduler</string>
+				<int64 name="SourceAssetId">-1</int64>
+				<SharedString name="Tags">yuZpQdnvvUBOTYh1jqZ2cA==</SharedString>
+			</Properties>
+		</Item>
+		<Item class="ModuleScript" referent="RBX77C0639C4B1D40828A62A8B6EF559EFD">
+			<Properties>
+				<Content name="LinkedSource"><null/></Content>
+				<ProtectedString name="Source"><![CDATA[local Signal = require(script.Parent.Signal)
+
+local PREFIX = "BlenderBridge_"
+
+local Settings = {}
+
+Settings.Defaults = {
+	host = "localhost",
+	port = 51580,
+	scale = 1,
+	offset = "0, 0, 0",
+	groupByCollection = true,
+	doubleSided = "Never",
+	castShadow = true,
+	lockedObjects = false,
+	labels = false,
+	textures = true,
+	maxTex = 1024,
+	encoding = "RAW",
+	cacheSeconds = 30,
+	budgetMs = 10,
+	uploadToGroup = false,
+	uploadGroupId = 0,
+	uploadReplace = true,
+	uploadTextures = true,
+	uploadOffset = "0, 20, 0",
+	lastInstance = "",
+	lastPath = "",
+	greyboxParts = false,
+	cameraLive = false,
+	cameraViewport = false,
+	cameraWithRigs = true,
+}
+
+Settings.Values = table.clone(Settings.Defaults)
+Settings.Changed = Signal.new()
+
+local Plugin = nil
+
+--[[ Plugin Save/Load ]]
+function Settings.Init(p)
+	Plugin = p
+	for key,default in Settings.Defaults do
+		local ok,v = pcall(function()
+			return p:GetSetting(PREFIX .. key)
+		end)
+		if ok and v ~= nil and typeof(v) == typeof(default) then
+			Settings.Values[key] = v
+		end
+	end
+end
+
+function Settings.Get(key)
+	return Settings.Values[key]
+end
+
+function Settings.Set(key,value)
+	if Settings.Values[key] == value then
+		return
+	end
+	Settings.Values[key] = value
+	if Plugin then
+		pcall(function()
+			Plugin:SetSetting(PREFIX .. key,value)
+		end)
+	end
+	Settings.Changed:Fire(key,value)
+end
+
+-- Placement
+function Settings.Offset()
+	local nums = {}
+	for n in string.gmatch(tostring(Settings.Values.offset),"[%d%.eE+%-]+") do
+		table.insert(nums,tonumber(n) or 0)
+	end
+	return Vector3.new(nums[1] or 0,nums[2] or 0,nums[3] or 0)
+end
+
+function Settings.UploadOffset()
+	local nums = {}
+	for n in string.gmatch(tostring(Settings.Values.uploadOffset),"[%d%.eE+%-]+") do
+		table.insert(nums,tonumber(n) or 0)
+	end
+	return Vector3.new(nums[1] or 0,nums[2] or 0,nums[3] or 0)
+end
+
+return Settings
+]]></ProtectedString>
+				<string name="ScriptGuid">{4A96F909-19C6-4A27-8FE1-290B3DA53B63}</string>
+				<BinaryString name="AttributesSerialize"/>
+				<SecurityCapabilities name="Capabilities">0</SecurityCapabilities>
+				<bool name="DefinesCapabilities">false</bool>
+				<string name="Name">Settings</string>
+				<int64 name="SourceAssetId">-1</int64>
+				<SharedString name="Tags">yuZpQdnvvUBOTYh1jqZ2cA==</SharedString>
+			</Properties>
+		</Item>
+		<Item class="ModuleScript" referent="RBXB207AA49C8D3413D9BEB099846E3FB38">
+			<Properties>
+				<Content name="LinkedSource"><null/></Content>
+				<ProtectedString name="Source"><![CDATA[local Signal = {}
+Signal.__index = Signal
+
+
+function Signal.new()
+	return setmetatable({ _handlers = {} },Signal)
+end
+
+function Signal.Connect(self,fn)
+	table.insert(self._handlers,fn)
+	return {
+		Disconnect = function()
+			local i = table.find(self._handlers,fn)
+			if i then
+				table.remove(self._handlers,i)
+			end
+		end,
+	}
+end
+
+function Signal.Fire(self,...)
+	for _,fn in table.clone(self._handlers) do
+		task.spawn(fn,...)
+	end
+end
+
+return Signal
+]]></ProtectedString>
+				<string name="ScriptGuid">{B00A2169-E194-4C35-A510-8C4EFBB807C0}</string>
+				<BinaryString name="AttributesSerialize"/>
+				<SecurityCapabilities name="Capabilities">0</SecurityCapabilities>
+				<bool name="DefinesCapabilities">false</bool>
+				<string name="Name">Signal</string>
+				<int64 name="SourceAssetId">-1</int64>
+				<SharedString name="Tags">yuZpQdnvvUBOTYh1jqZ2cA==</SharedString>
+			</Properties>
+		</Item>
+		<Item class="ModuleScript" referent="RBXA4C8FEA3A7D84DC4AA3AE8F37888ADE0">
+			<Properties>
+				<Content name="LinkedSource"><null/></Content>
+				<ProtectedString name="Source"><![CDATA[local AssetService = game:GetService("AssetService")
+
+local Store = {}
+
+
+Store.Tex = {}
+Store.Mat = {}
+Store.Mesh = {}
+Store.Asset = {}
+Store.Anim = {}
+
+local KINDS = { "tex","mat","mesh","asset","anim" }
+local Refs = { tex = {},mat = {},mesh = {},asset = {},anim = {} }
+local ZeroSince = { tex = {},mat = {},mesh = {},asset = {},anim = {} }
+
+local MAP_KEYS = { "ColorMap","NormalMap","MetalnessMap","RoughnessMap","EmissiveMask" }
+local RETRY_FAILED = 15
+
+local function Tbl(kind)
+	return Store[kind:sub(1,1):upper()..kind:sub(2)]
+end
+
+--[[ Refs ]]
+function Store.Retain(kind,key)
+	Refs[kind][key] = (Refs[kind][key] or 0) + 1
+	ZeroSince[kind][key] = nil
+end
+
+function Store.Release(kind,key)
+	local n = (Refs[kind][key] or 0) - 1
+	if n <= 0 then
+		Refs[kind][key] = nil
+		if Tbl(kind)[key] then
+			ZeroSince[kind][key] = os.clock()
+		end
+	else
+		Refs[kind][key] = n
+	end
+end
+
+local function Track(kind,key)
+	if not Refs[kind][key] then
+		ZeroSince[kind][key] = os.clock()
+	end
+end
+
+function Store.Has(kind,key)
+	return Tbl(kind)[key] ~= nil
+end
+
+--[[ Add ]]
+function Store.AddTex(key,w,h,pixels,err)
+	if Store.Tex[key] then
+		return true,nil
+	end
+	local rec = { image = nil,w = w,h = h,failed = pixels == nil,failedAt = os.clock() }
+	if pixels then
+		local ok,res = pcall(function()
+			local img = AssetService:CreateEditableImage({ Size = Vector2.new(w,h) })
+			assert(img,"EditableImage budget exceeded")
+			img:WritePixelsBuffer(Vector2.zero,Vector2.new(w,h),pixels)
+			return img
+		end)
+		if ok then
+			rec.image = res
+		else
+			rec.failed = true
+			err = tostring(res)
+		end
+	end
+	Store.Tex[key] = rec
+	Track("tex",key)
+	return not rec.failed,err
+end
+
+function Store.AddMat(key,desc)
+	if Store.Mat[key] then
+		return
+	end
+	Store.Mat[key] = { desc = desc,sa = nil,built = false }
+	for _,tkey in desc.maps or {} do
+		Store.Retain("tex",tkey)
+	end
+	Track("mat",key)
+end
+
+function Store.AddMesh(key,header,em,err)
+	if Store.Mesh[key] then
+		return true,nil
+	end
+	local rec = { em = em,template = nil,tris = header.nt or 0,failed = em == nil,failedAt = os.clock(),bones = header.bones }
+	if em then
+		local ok,part = pcall(function()
+			return AssetService:CreateMeshPartAsync(Content.fromObject(em),{
+				CollisionFidelity = Enum.CollisionFidelity.Box,
+				RenderFidelity = Enum.RenderFidelity.Precise,
+			})
+		end)
+		if ok and part then
+			rec.template = part
+		else
+			em:Destroy()
+			return false,tostring(part)
+		end
+	end
+	Store.Mesh[key] = rec
+	Track("mesh",key)
+	return not rec.failed,err
+end
+
+function Store.AddAnim(key,header,data)
+	if Store.Anim[key] then
+		return
+	end
+	Store.Anim[key] = { header = header,data = data }
+	Track("anim",key)
+end
+
+function Store.AddAsset(key,parts)
+	if Store.Asset[key] then
+		return
+	end
+	Store.Asset[key] = { parts = parts }
+	for _,p in parts do
+		Store.Retain("mesh",p[1])
+		Store.Retain("mat",p[2])
+	end
+	Track("asset",key)
+end
+
+--[[ Lookups ]]
+function Store.Missing(akey)
+	local out = {}
+	local function need(kind,key)
+		out[kind] = out[kind] or {}
+		table.insert(out[kind],key)
+	end
+	local a = Store.Asset[akey]
+	if not a then
+		need("asset",akey)
+		return out
+	end
+	for _,p in a.parts do
+		if not Store.Mesh[p[1]] then
+			need("mesh",p[1])
+		end
+		local m = Store.Mat[p[2]]
+		if not m then
+			need("mat",p[2])
+		else
+			for _,tkey in m.desc.maps or {} do
+				if not Store.Tex[tkey] then
+					need("tex",tkey)
+				end
+			end
+		end
+	end
+	return out
+end
+
+-- Failed meshes/textures get another chance once editable memory has had time to free up
+function Store.ResetFailed(akey)
+	local a = Store.Asset[akey]
+	if not a then
+		return false
+	end
+	local now = os.clock()
+	local any = false
+	local function stale(rec)
+		return rec and rec.failed and now - rec.failedAt > RETRY_FAILED
+	end
+	for _,p in a.parts do
+		if stale(Store.Mesh[p[1]]) then
+			Store.Mesh[p[1]] = nil
+			any = true
+		end
+		local m = Store.Mat[p[2]]
+		local texReset = false
+		for _,tkey in (if m then m.desc.maps else nil) or {} do
+			if stale(Store.Tex[tkey]) then
+				Store.Tex[tkey] = nil
+				texReset = true
+			end
+		end
+		if texReset then
+			if m.sa then
+				m.sa:Destroy()
+			end
+			m.sa,m.built = nil,false
+			any = true
+		end
+	end
+	return any
+end
+
+function Store.Surface(matKey)
+	local m = Store.Mat[matKey]
+	if not m then
+		return nil,false
+	end
+	if not m.built then
+		m.built = true
+		local maps = {}
+		local any = false
+		for _,slot in MAP_KEYS do
+			local tkey = m.desc.maps and m.desc.maps[slot]
+			local t = tkey and Store.Tex[tkey]
+			if t and t.image then
+				maps[slot] = Content.fromObject(t.image)
+				any = true
+			end
+		end
+		if any then
+			local ok,sa = pcall(AssetService.CreateSurfaceAppearanceAsync,AssetService,maps)
+			if ok and sa then
+				local alpha = (Enum.AlphaMode)[m.desc.alpha or "Overlay"] or Enum.AlphaMode.Overlay
+				sa.AlphaMode = alpha
+				sa.Color = Color3.new(1,1,1)
+				if maps.EmissiveMask then
+					local tint = m.desc.tint or { 1,1,1 }
+					sa.EmissiveTint = Color3.new(tint[1],tint[2],tint[3])
+					sa.EmissiveStrength = m.desc.emit or 0
+				else
+					sa.EmissiveStrength = 0
+				end
+				sa.Name = "BlenderMaterial"
+				m.sa = sa
+			end
+		end
+	end
+	if not m.sa then
+		return nil,false
+	end
+	return m.sa:Clone(),m.sa.ColorMapContent.SourceType ~= Enum.ContentSourceType.None
+end
+
+--[[ Cleanup ]]
+local function Destroy(kind,key)
+	local rec = Tbl(kind)[key]
+	local released = {}
+	if not rec then
+		return released
+	end
+	Tbl(kind)[key] = nil
+	ZeroSince[kind][key] = nil
+	Refs[kind][key] = nil
+	if kind == "tex" then
+		if rec.image then
+			rec.image:Destroy()
+		end
+	elseif kind == "mat" then
+		if rec.sa then
+			rec.sa:Destroy()
+		end
+		for _,tkey in rec.desc.maps or {} do
+			Store.Release("tex",tkey)
+			table.insert(released,tkey)
+		end
+	elseif kind == "mesh" then
+		if rec.template then
+			rec.template:Destroy()
+		end
+		if rec.em then
+			rec.em:Destroy()
+		end
+	elseif kind == "asset" then
+		for _,p in rec.parts do
+			Store.Release("mesh",p[1])
+			Store.Release("mat",p[2])
+			table.insert(released,p[1])
+			table.insert(released,p[2])
+		end
+	end
+	return released
+end
+
+function Store.GC(keep,protect)
+	local now = os.clock()
+	local freed = {}
+	local cascade = {}
+	for _,kind in { "asset","mat","mesh","tex","anim" } do
+		for key,since in table.clone(ZeroSince[kind]) do
+			if (now - since >= keep or cascade[key]) and not Refs[kind][key] and not (protect and protect[key]) then
+				for _,dep in Destroy(kind,key) do
+					cascade[dep] = true
+				end
+				freed[kind] = freed[kind] or {}
+				table.insert(freed[kind],key)
+			end
+		end
+	end
+	return freed
+end
+
+function Store.Forget(kind,key)
+	Destroy(kind,key)
+end
+
+function Store.Have()
+	local out = {}
+	for _,kind in KINDS do
+		local list = {}
+		for key,rec in Tbl(kind) do
+			if not rec.failed then
+				table.insert(list,key)
+			end
+		end
+		out[kind] = list
+	end
+	return out
+end
+
+function Store.Clear()
+	for _,kind in { "asset","mat","mesh","tex","anim" } do
+		for key in table.clone(Tbl(kind)) do
+			Destroy(kind,key)
+		end
+		table.clear(Refs[kind])
+		table.clear(ZeroSince[kind])
+	end
+end
+
+function Store.Stats()
+	local tex,texBytes,meshes,tris = 0,0,0,0
+	for _,t in Store.Tex do
+		if t.image then
+			tex += 1
+			texBytes += t.w * t.h * 4
+		end
+	end
+	for _,m in Store.Mesh do
+		if m.template then
+			meshes += 1
+			tris += m.tris
+		end
+	end
+	local assets = 0
+	for _ in Store.Asset do
+		assets += 1
+	end
+	return { textures = tex,texBytes = texBytes,meshes = meshes,meshTris = tris,assets = assets }
+end
+
+return Store
+]]></ProtectedString>
+				<string name="ScriptGuid">{8FD45CA7-0597-40A9-B219-464C79B7200B}</string>
+				<BinaryString name="AttributesSerialize"/>
+				<SecurityCapabilities name="Capabilities">0</SecurityCapabilities>
+				<bool name="DefinesCapabilities">false</bool>
+				<string name="Name">Store</string>
+				<int64 name="SourceAssetId">-1</int64>
+				<SharedString name="Tags">yuZpQdnvvUBOTYh1jqZ2cA==</SharedString>
+			</Properties>
+		</Item>
+		<Item class="ModuleScript" referent="RBX861C6391C8894389BAEEEC7A832CD142">
+			<Properties>
+				<Content name="LinkedSource"><null/></Content>
+				<ProtectedString name="Source"><![CDATA[-- Minimal status panel. BlenderBridge is driven through the agent API (see Agent); this only shows what's happening.
+local Bridge = require(script.Parent.Bridge)
+local Connection = require(script.Parent.Connection)
+local Info = require(script.Parent.Info)
+local Instances = require(script.Parent.Instances)
+local Scene = require(script.Parent.Scene)
+local Upload = require(script.Parent.Upload)
+
+local UI = {}
+
+local Widget,Status,Detail,Stats,Log,ConnectButton
+
+local C = {
+	bg = Color3.fromHex("1b1f24"),
+	panel = Color3.fromHex("232930"),
+	text = Color3.fromHex("e6e9ee"),
+	muted = Color3.fromHex("8b95a1"),
+	ok = Color3.fromHex("4cc38a"),
+	warn = Color3.fromHex("e5b454"),
+	bad = Color3.fromHex("e5645a"),
+	accent = Color3.fromHex("3d7eff"),
+}
+
+local function New(class,props,parent)
+	local o = Instance.new(class)
+	for k,v in props do
+		o[k] = v
+	end
+	o.Parent = parent
+	return o
+end
+
+local function Text(parent,order,size,color,font)
+	return New("TextLabel",{
+		BackgroundTransparency = 1,
+		Size = UDim2.new(1,0,0,0),
+		AutomaticSize = Enum.AutomaticSize.Y,
+		Font = font or Enum.Font.Gotham,
+		TextSize = size,
+		TextColor3 = color or C.text,
+		TextXAlignment = Enum.TextXAlignment.Left,
+		TextYAlignment = Enum.TextYAlignment.Top,
+		TextWrapped = true,
+		RichText = false,
+		LayoutOrder = order,
+		Text = "",
+	},parent)
+end
+
+function UI.Build(plugin)
+	local info = DockWidgetPluginGuiInfo.new(Enum.InitialDockState.Float,false,false,320,260,260,180)
+	Widget = plugin:CreateDockWidgetPluginGuiAsync("BlenderBridge",info)
+	Widget.Title = `{Info.NAME} · agent mode`
+	Widget.Name = "BlenderBridge"
+
+	local root = New("ScrollingFrame",{
+		BackgroundColor3 = C.bg,
+		BorderSizePixel = 0,
+		Size = UDim2.fromScale(1,1),
+		CanvasSize = UDim2.new(),
+		AutomaticCanvasSize = Enum.AutomaticSize.Y,
+		ScrollBarThickness = 4,
+	},Widget)
+	New("UIPadding",{ PaddingTop = UDim.new(0,10),PaddingBottom = UDim.new(0,10),PaddingLeft = UDim.new(0,12),PaddingRight = UDim.new(0,12) },root)
+	New("UIListLayout",{ Padding = UDim.new(0,6),SortOrder = Enum.SortOrder.LayoutOrder },root)
+
+	Status = Text(root,1,16,C.text,Enum.Font.GothamBold)
+	Detail = Text(root,2,12,C.muted)
+	Stats = Text(root,3,12,C.muted)
+
+	ConnectButton = New("TextButton",{
+		LayoutOrder = 4,
+		Size = UDim2.new(1,0,0,28),
+		BackgroundColor3 = C.panel,
+		TextColor3 = C.text,
+		Font = Enum.Font.GothamMedium,
+		TextSize = 13,
+		AutoButtonColor = true,
+		Text = "Connect",
+	},root)
+	New("UICorner",{ CornerRadius = UDim.new(0,6) },ConnectButton)
+	ConnectButton.Activated:Connect(function()
+		if Connection.State == "Disconnected" then
+			task.spawn(function()
+				Instances.Scan()
+				local pick = Instances.List[1]
+				if #Instances.List > 1 then
+					Bridge.Log("Several Blender windows are open; connecting to the first. Agents should call connect with a file/port.")
+				end
+				if pick then
+					Instances.ConnectTo(pick)
+				else
+					Bridge.Log("No Blender windows found")
+				end
+			end)
+		else
+			Connection.Disconnect()
+		end
+	end)
+
+	local hint = Text(root,5,11,C.muted,Enum.Font.Code)
+	hint.Text = 'Agent API: game.CoreGui.BlenderBridgeAgent.Call:Invoke("help")'
+
+	Log = Text(root,6,11,C.muted,Enum.Font.Code)
+
+	return Widget
+end
+
+function UI.Refresh()
+	if not Widget or not Widget.Enabled then
+		return
+	end
+	local st = Connection.State
+	local color = if st == "Connected" then C.ok elseif st == "Error" then C.bad elseif st == "Disconnected" then C.muted else C.warn
+	Status.TextColor3 = color
+	Status.Text = st
+	local b = Bridge.Blender
+	if st == "Connected" and b.version then
+		local lat = if Connection.Latency then string.format(" · %d ms",Connection.Latency) else ""
+		Detail.Text = `Blender {b.version} · {b.file or ""}{lat}`
+	else
+		Detail.Text = Connection.Detail
+	end
+	local n,tris = Scene.Count()
+	local pending = 0
+	for _ in Scene.Pending do
+		pending += 1
+	end
+	Stats.Text = string.format("%d objects · %s tris · %d pending · queue %d%s%s",n,tostring(tris),pending,Bridge.Queued(),
+		if Bridge.Busy then " · building" else "",if Upload.Busy then " · uploading" else "")
+	ConnectButton.Text = if st == "Disconnected" then "Connect" else "Disconnect"
+	local tail = {}
+	for i = math.max(1,#Bridge.Lines - 7),#Bridge.Lines do
+		table.insert(tail,Bridge.Lines[i])
+	end
+	Log.Text = table.concat(tail,"\n")
+end
+
+return UI
+]]></ProtectedString>
+				<string name="ScriptGuid">{09F1CCC9-3FD8-4958-9AF8-C3F962BC6A06}</string>
+				<BinaryString name="AttributesSerialize"/>
+				<SecurityCapabilities name="Capabilities">0</SecurityCapabilities>
+				<bool name="DefinesCapabilities">false</bool>
+				<string name="Name">UI</string>
+				<int64 name="SourceAssetId">-1</int64>
+				<SharedString name="Tags">yuZpQdnvvUBOTYh1jqZ2cA==</SharedString>
+			</Properties>
+		</Item>
+		<Item class="ModuleScript" referent="RBXB6277EB56D3B44689CA415D068EEF8CA">
+			<Properties>
+				<Content name="LinkedSource"><null/></Content>
+				<ProtectedString name="Source"><![CDATA[local AssetService = game:GetService("AssetService")
+
+local AssetIds = require(script.Parent.AssetIds)
+local Bridge = require(script.Parent.Bridge)
+local History = require(script.Parent.History)
+local Rigs = require(script.Parent.Rigs)
+local Scene = require(script.Parent.Scene)
+local Settings = require(script.Parent.Settings)
+local Store = require(script.Parent.Store)
+
+local Upload = {}
+
+
+local MAP_SLOTS = {
+	{ "ColorMap","ColorMapContent" },
+	{ "NormalMap","NormalMapContent" },
+	{ "MetalnessMap","MetalnessMapContent" },
+	{ "RoughnessMap","RoughnessMapContent" },
+	{ "EmissiveMask","EmissiveMaskContent" },
+}
+local SPACING = 2.1
+local MESH_RETRIES = 10
+local OUTPUT_NAME = "BlenderBridgeUploaded"
+
+local LastRequest = 0
+
+Upload.Busy = false
+
+--[[ Grouping ]]
+local function BaseName(name)
+	local b = string.gsub(name,"[%s%._%-]*%d+$","")
+	b = string.gsub(b,"^%s+","")
+	b = string.gsub(b,"%s+$","")
+	return b
+end
+
+local function GroupName(names)
+	if #names == 1 then
+		return names[1],names[1]
+	end
+	local base = BaseName(names[1])
+	for i = 2,#names do
+		if string.lower(BaseName(names[i])) ~= string.lower(base) then
+			base = ""
+			break
+		end
+	end
+	if base == "" then
+		local prefix = names[1]
+		for i = 2,#names do
+			local n = names[i]
+			local k = 0
+			while k < #prefix and k < #n and string.lower(string.sub(prefix,k + 1,k + 1)) == string.lower(string.sub(n,k + 1,k + 1)) do
+				k += 1
+			end
+			prefix = string.sub(prefix,1,k)
+		end
+		prefix = string.gsub(prefix,"[%s%._%-]+$","")
+		base = if #prefix >= 3 then prefix else "LinkedObject"
+	end
+	return `{base}(x{#names})`,base
+end
+
+local function CommonAssetId(ids)
+	local counts,best,bestN = {},nil,0
+	for _,id in ids do
+		local d = Scene.Desired[id]
+		local m = d and d.m
+		if type(m) == "string" and string.match(m,"^%d+$") then
+			counts[m] = (counts[m] or 0) + 1
+			if counts[m] > bestN then
+				best,bestN = m,counts[m]
+			end
+		end
+	end
+	return best
+end
+
+function Upload.Groups()
+	local by = {}
+	for id,item in Scene.Items do
+		if item.asset and not item.greybox and #item.parts > 0 and not Scene.Pending[id] and Scene.Desired[id] then
+			by[item.asset] = by[item.asset] or {}
+			table.insert(by[item.asset],item)
+		end
+	end
+	local out = {}
+	for asset,items in by do
+		table.sort(items,function(a,b)
+			local na,nb = Scene.Desired[a.id].n,Scene.Desired[b.id].n
+			return if na == nb then a.id < b.id else na < nb
+		end)
+		local ids,names = {},{}
+		for _,item in items do
+			table.insert(ids,item.id)
+			table.insert(names,Scene.Desired[item.id].n)
+		end
+		local display,assetName = GroupName(names)
+		table.insert(out,{
+			anims = Upload.RigAnims(items[1]),
+			asset = asset,
+			ids = ids,
+			names = names,
+			display = display,
+			assetName = assetName,
+			assetId = CommonAssetId(ids),
+			rep = items[1],
+		})
+	end
+	table.sort(out,function(a,b)
+		return if a.display == b.display then a.asset < b.asset else string.lower(a.display) < string.lower(b.display)
+	end)
+	return out
+end
+
+function Upload.Greyboxes()
+	local out = {}
+	for id,item in Scene.Items do
+		if item.greybox and item.parts[1] and Scene.Desired[id] then
+			table.insert(out,item)
+		end
+	end
+	table.sort(out,function(a,b)
+		return Scene.Desired[a.id].n < Scene.Desired[b.id].n
+	end)
+	return out
+end
+
+function Upload.RigAnims(item)
+	local out = {}
+	local d = Scene.Desired[item.id]
+	if item.bones and d and d.rig and d.rig.an then
+		for _,key in d.rig.an do
+			if Store.Anim[key] then
+				table.insert(out,key)
+			end
+		end
+	end
+	return out
+end
+
+function Upload.Points(item,maxPoints)
+	local out = {}
+	local total = 0
+	local lists = {}
+	for i,part in item.parts do
+		local mesh = Store.Mesh[item.partMesh[i]]
+		local em = mesh and mesh.em
+		if em then
+			local verts = em:GetVertices()
+			total += #verts
+			table.insert(lists,{ part = part,em = em,verts = verts,base = mesh.template and mesh.template.MeshSize or part.MeshSize })
+		end
+	end
+	local stride = math.max(1,math.ceil(total / maxPoints))
+	local pivot = item.pivot or item.model.WorldPivot
+	for _,l in lists do
+		local rel = pivot:ToObjectSpace(l.part.CFrame)
+		local scale = l.part.Size / l.base
+		for j = 1,#l.verts,stride do
+			table.insert(out,rel * (l.em:GetPosition(l.verts[j]) * scale))
+		end
+	end
+	if #out == 0 then
+		for _,part in item.parts do
+			local rel = pivot:ToObjectSpace(part.CFrame)
+			for x = -1,1,2 do
+				for y = -1,1,2 do
+					for z = -1,1,2 do
+						table.insert(out,rel * (part.Size * Vector3.new(x,y,z) / 2))
+					end
+				end
+			end
+		end
+	end
+	return out
+end
+
+--[[ Asset Requests ]]
+local function Request(fn)
+	for attempt = 1,4 do
+		local wait = LastRequest + SPACING - os.clock()
+		if wait > 0 then
+			task.wait(wait)
+		end
+		LastRequest = os.clock()
+		local ok,a,b = pcall(fn)
+		if ok and a == Enum.CreateAssetResult.Success then
+			return true,b,nil
+		end
+		local err = if ok then `{tostring(a)}{if b ~= nil then " (" .. tostring(b) .. ")" else ""}` else tostring(a)
+		local low = string.lower(err)
+		local throttled = string.find(low,"rate") or string.find(low,"429") or string.find(low,"too many") or string.find(low,"throttl")
+		if not throttled or attempt == 4 then
+			return false,nil,err
+		end
+		task.wait(10 * attempt)
+	end
+	return false,nil,"Upload failed"
+end
+
+local function Params(creator,name,description,extra)
+	local p = {
+		CreatorId = creator.CreatorId,
+		CreatorType = creator.CreatorType,
+		Name = string.sub(name,1,50),
+		Description = string.sub(description,1,1000),
+	}
+	for k,v in (extra or {}) do
+		p[k] = v
+	end
+	return p
+end
+
+local function SubAsset(kind,key,creator,name)
+	local who = AssetIds.Creator(creator)
+	local known = AssetIds.Get(kind,who,key)
+	if known then
+		return known,nil
+	end
+	local object,assetType,desc
+	if kind == "mesh" then
+		local mesh = Store.Mesh[key]
+		object = mesh and mesh.em
+		assetType,desc = Enum.AssetType.Mesh,"Mesh uploaded with BlenderBridge"
+	else
+		local tex = Store.Tex[key]
+		object = tex and tex.image
+		assetType,desc = Enum.AssetType.Image,"Texture uploaded with BlenderBridge"
+	end
+	if not object then
+		return nil,`{kind} is no longer loaded`
+	end
+	local ok,id,err = Request(function()
+		return AssetService:CreateAssetAsync(object,assetType,Params(creator,name,desc))
+	end)
+	if not ok then
+		return nil,err
+	end
+	id = tostring(id)
+	AssetIds.Set(kind,who,key,id)
+	return id,nil
+end
+
+local function MeshPartFrom(id)
+	local last
+	for _ = 1,MESH_RETRIES do
+		local ok,part = pcall(function()
+			return AssetService:CreateMeshPartAsync(Content.fromUri("rbxassetid://" .. id),{
+				CollisionFidelity = Enum.CollisionFidelity.Default,
+				RenderFidelity = Enum.RenderFidelity.Automatic,
+			})
+		end)
+		if ok and part then
+			return part,nil
+		end
+		last = tostring(part)
+		task.wait(1.5)
+	end
+	return nil,last
+end
+
+--[[ Model ]]
+local function Plan(item,creator,withTextures)
+	local who = AssetIds.Creator(creator)
+	local meshes,textures,seen = {},{},{}
+	local pendingMeshes,pendingTextures = 0,0
+	for i,meshKey in item.partMesh do
+		if not seen[meshKey] then
+			seen[meshKey] = true
+			table.insert(meshes,meshKey)
+			if not AssetIds.Get("mesh",who,meshKey) then
+				pendingMeshes += 1
+			end
+		end
+		local mat = if withTextures then Store.Mat[item.partMat[i]] else nil
+		for _,slot in MAP_SLOTS do
+			local tkey = mat and mat.desc.maps and mat.desc.maps[slot[1]]
+			local tex = tkey and Store.Tex[tkey]
+			if tex and tex.image and not seen[tkey] then
+				seen[tkey] = true
+				table.insert(textures,tkey)
+				if not AssetIds.Get("image",who,tkey) then
+					pendingTextures += 1
+				end
+			end
+		end
+	end
+	return meshes,textures,pendingMeshes,pendingTextures
+end
+
+local MAP_LABELS = {
+	ColorMap = "color map",
+	NormalMap = "normal map",
+	MetalnessMap = "metalness map",
+	RoughnessMap = "roughness map",
+	EmissiveMask = "emissive mask",
+}
+
+local function BuildModel(g,creator,replace,withTextures,status)
+	local item = g.rep
+	local meshes,textures,pendingMeshes,pendingTextures = Plan(item,creator,withTextures)
+	local who0 = AssetIds.Creator(creator)
+	local animPlan = {}
+	local pendingAnims = 0
+	for _,key in (g.anims or {}) do
+		local anim = Store.Anim[key]
+		local name = anim.header.name
+		local known = AssetIds.GetAnim(who0,name)
+		local mode = if known and known.key == key then "reuse" elseif known and replace then "version" else "new"
+		table.insert(animPlan,{ key = key,name = name,mode = mode,known = known })
+		if mode ~= "reuse" then
+			pendingAnims += 1
+		end
+	end
+	local total = pendingMeshes + pendingTextures + pendingAnims + 1
+	local done,meshNo,texNo = 0,0,0
+	local function uploaded(kind,key,name,slot)
+		local fresh = AssetIds.Get(kind,AssetIds.Creator(creator),key) == nil
+		if fresh then
+			local text
+			if kind == "mesh" then
+				meshNo += 1
+				text = if pendingMeshes == 1 then "Uploading mesh" else `Uploading mesh {meshNo} of {pendingMeshes}`
+			else
+				texNo += 1
+				local what = MAP_LABELS[slot or ""] or "texture"
+				text = if pendingTextures == 1 then `Uploading {what}` else `Uploading {what} (texture {texNo} of {pendingTextures})`
+			end
+			status(text,done / total)
+		end
+		local id,err = SubAsset(kind,key,creator,name)
+		if fresh and id then
+			done += 1
+		end
+		return id,err
+	end
+	local reusedParts = {}
+	local rm,rt,ra = #meshes - pendingMeshes,#textures - pendingTextures,#animPlan - pendingAnims
+	if rm > 0 then
+		table.insert(reusedParts,if rm == 1 then "1 mesh" else `{rm} meshes`)
+	end
+	if rt > 0 then
+		table.insert(reusedParts,if rt == 1 then "1 texture" else `{rt} textures`)
+	end
+	if ra > 0 then
+		table.insert(reusedParts,if ra == 1 then "1 animation" else `{ra} animations`)
+	end
+	local reusedText = if #reusedParts > 1
+		then table.concat(reusedParts,", ",1,#reusedParts - 1) .. " and " .. reusedParts[#reusedParts]
+		else reusedParts[1]
+	status(if reusedText then `Reusing {reusedText} already uploaded` else "Preparing",0)
+	local model = Instance.new("Model")
+	model.Name = g.assetName
+	local pivot = item.pivot or item.model.WorldPivot
+	local built = {}
+	local meshList,imageList,seenImage = {},{},{}
+	local surfaces = 0
+	local biggest,biggestSize = nil,-1
+	for i,preview in item.parts do
+		local meshKey,matKey = item.partMesh[i],item.partMat[i]
+		local meshId,err = uploaded("mesh",meshKey,`{g.assetName}_Mesh{i}`)
+		if not meshId then
+			model:Destroy()
+			return nil,"Mesh upload failed: " .. tostring(err),nil
+		end
+		table.insert(meshList,{ if #item.parts == 1 then g.assetName else `{g.assetName}_{preview.Name}`,meshId })
+		local part,perr = MeshPartFrom(meshId)
+		if not part then
+			model:Destroy()
+			return nil,"Mesh didn't load: " .. tostring(perr),nil
+		end
+		part.Name = preview.Name
+		part.Size = preview.Size
+		part.CFrame = pivot:ToObjectSpace(preview.CFrame)
+		part.Anchored = true
+		part.Color = preview.Color
+		part.Material = preview.Material
+		part.DoubleSided = preview.DoubleSided
+		part.CastShadow = preview.CastShadow
+		local mat = Store.Mat[matKey]
+		local previewSa = preview:FindFirstChildOfClass("SurfaceAppearance")
+		part.Transparency = if previewSa and withTextures then preview.Transparency else 0
+		if previewSa and not withTextures and mat and mat.desc.avg then
+			local c = mat.desc.avg
+			part.Color = Color3.fromRGB(c[1],c[2],c[3])
+		end
+		if mat and previewSa and withTextures then
+			local sa = Instance.new("SurfaceAppearance")
+			for _,slot in MAP_SLOTS do
+				local tkey = mat.desc.maps and mat.desc.maps[slot[1]]
+				if tkey and Store.Tex[tkey] and Store.Tex[tkey].image then
+					local imageId,ierr = uploaded("image",tkey,`{mat.desc.name or g.assetName}_{slot[1]}`,slot[1])
+					if not imageId then
+						part:Destroy()
+						model:Destroy()
+						return nil,"Texture upload failed: " .. tostring(ierr),nil
+					end
+					sa[slot[2]] = Content.fromUri("rbxassetid://" .. imageId)
+					local matName = mat.desc.name or preview.Name
+					if not seenImage[matName .. "|" .. slot[1]] then
+						seenImage[matName .. "|" .. slot[1]] = true
+						table.insert(imageList,{ matName,slot[1],imageId })
+					end
+				end
+			end
+			sa.AlphaMode = previewSa.AlphaMode
+			sa.Color = previewSa.Color
+			sa.EmissiveTint = previewSa.EmissiveTint
+			sa.EmissiveStrength = previewSa.EmissiveStrength
+			sa.Parent = part
+			surfaces += 1
+		end
+		part.Parent = model
+		built[i] = part
+		if part.Size.Magnitude > biggestSize then
+			biggest,biggestSize = part,part.Size.Magnitude
+		end
+	end
+	model.PrimaryPart = biggest
+	model.WorldPivot = CFrame.identity
+
+	local animList,animMeta = {},{}
+	if item.bones and built[1] then
+		local host = built[1]
+		model.PrimaryPart = host
+		for _,child in item.parts[1]:GetChildren() do
+			if child:IsA("Bone") then
+				child:Clone().Parent = host
+			end
+		end
+		for i = 2,#built do
+			local weld = Instance.new("WeldConstraint")
+			weld.Part0 = host
+			weld.Part1 = built[i]
+			weld.Parent = built[i]
+		end
+		local controller = Instance.new("AnimationController")
+		controller.Parent = model
+		Instance.new("Animator").Parent = controller
+		local folder = Instance.new("Folder")
+		folder.Name = "Animations"
+		folder.Parent = model
+		-- Editable copies of every clip, next to the uploaded ids
+		local saves = Instance.new("Folder")
+		saves.Name = "AnimSaves"
+		saves.Parent = model
+		local k = Settings.Get("scale")
+		local animNo = 0
+		for _,a in animPlan do
+			local id = if a.known then a.known.id else nil
+			local ks = Rigs.Sequence(Store.Anim[a.key],host.Name,k)
+			if a.mode ~= "reuse" then
+				animNo += 1
+				local verb = if a.mode == "version" then "Updating" else "Uploading"
+				status(if pendingAnims == 1 then `{verb} animation {a.name}` else `{verb} animation {a.name} ({animNo} of {pendingAnims})`,done / total)
+				local p = Params(creator,a.name,"Animation uploaded with BlenderBridge")
+				local ok,value,aerr
+				if a.mode == "version" then
+					ok,value,aerr = Request(function()
+						return AssetService:CreateAssetVersionAsync(ks,Enum.AssetType.Animation,tonumber(a.known.id),p)
+					end)
+				else
+					ok,value,aerr = Request(function()
+						return AssetService:CreateAssetAsync(ks,Enum.AssetType.Animation,p)
+					end)
+					id = if ok then tostring(value) else nil
+				end
+				if not ok then
+					ks:Destroy()
+					model:Destroy()
+					return nil,`Animation {a.name} failed: {aerr}`,nil
+				end
+				AssetIds.SetAnim(who0,a.name,id,a.key)
+				done += 1
+			end
+			local animation = Instance.new("Animation")
+			animation.Name = a.name
+			animation.AnimationId = "rbxassetid://" .. id
+			animation.Parent = folder
+			ks:SetAttribute("AnimationId","rbxassetid://" .. id)
+			ks.Parent = saves
+			table.insert(animList,{ a.name,id })
+			animMeta[a.name] = { id = id,key = a.key }
+		end
+	end
+
+	local who = AssetIds.Creator(creator)
+	local ids = { meshes = {},textures = {} }
+	for _,k in meshes do
+		ids.meshes[k] = AssetIds.Get("mesh",who,k)
+	end
+	for _,k in textures do
+		ids.textures[k] = AssetIds.Get("image",who,k)
+	end
+	status("Publishing model",done / total)
+	return model,nil,{ parts = built,ids = ids,meshes = meshList,images = imageList,surfaces = surfaces,anims = animList,animMeta = animMeta }
+end
+
+local function OutputFolder()
+	local folder = workspace:FindFirstChild(OUTPUT_NAME)
+	if not folder then
+		folder = Instance.new("Folder")
+		folder.Name = OUTPUT_NAME
+		folder.Parent = workspace
+	end
+	local existing = {}
+	for _,child in folder:GetChildren() do
+		local id = child:GetAttribute("BlenderId")
+		if id then
+			existing[id] = child
+		end
+	end
+	return folder,existing
+end
+
+-- Greyboxes are copied straight from the preview, nothing is uploaded
+function Upload.PlaceGreyboxes()
+	local items = Upload.Greyboxes()
+	if #items == 0 then
+		return 0
+	end
+	local folder,existing = OutputFolder()
+	local offset = CFrame.new(Settings.UploadOffset())
+	for _,item in items do
+		local id = item.id
+		local preview = item.parts[1]
+		if existing[id] then
+			existing[id]:Destroy()
+		end
+		local copy = preview:Clone()
+		copy.Name = Scene.Desired[id].n
+		copy.CFrame = offset * preview.CFrame
+		copy.Locked = false
+		copy.CanCollide = true
+		copy.CanTouch = true
+		copy.CanQuery = true
+		copy:SetAttribute("BlenderId",id)
+		copy.Parent = folder
+	end
+	Bridge.Log(`Placed {#items} greybox part{if #items == 1 then "" else "s"} in Workspace.{OUTPUT_NAME}`)
+	return #items
+end
+
+local function Place(results)
+	if #results == 0 then
+		return
+	end
+	local folder,existing = OutputFolder()
+	local offset = Settings.UploadOffset()
+	for _,r in results do
+		for i,source in r.parts do
+			source:SetAttribute("BlenderBridgePart",i)
+		end
+		for _,id in r.group.ids do
+			local item = Scene.Items[id]
+			local d = Scene.Desired[id]
+			if item and d and item.asset == r.group.asset and #item.parts == #r.parts then
+				if existing[id] then
+					existing[id]:Destroy()
+				end
+				local pivot = item.pivot or item.model.WorldPivot
+				local base = CFrame.new(offset) * pivot
+				local copy = r.model:Clone()
+				copy.Name = d.n
+				for _,p in copy:GetDescendants() do
+					local i = p:IsA("BasePart") and p:GetAttribute("BlenderBridgePart")
+					if i then
+						local preview = item.parts[i]
+						p.Size = preview.Size
+						p.CFrame = base * pivot:ToObjectSpace(preview.CFrame)
+						p:SetAttribute("BlenderBridgePart",nil)
+					end
+				end
+				copy.WorldPivot = base
+				copy:SetAttribute("AssetId",r.assetId)
+				copy:SetAttribute("BlenderId",id)
+				copy.Parent = folder
+				if r.job and r.job.placed then
+					pcall(r.job.placed,copy)
+				end
+			end
+		end
+		r.model:Destroy()
+	end
+end
+
+
+--[[ Upload ]]
+function Upload.Run(jobs,creator,isCancelled,progress)
+	Upload.Busy = true
+	Bridge.Uploading = true
+	local who = AssetIds.Creator(creator)
+	local held = {}
+	for _,job in jobs do
+		if not held[job.group.asset] then
+			held[job.group.asset] = true
+			Store.Retain("asset",job.group.asset)
+		end
+		job.status("queued","Waiting",0)
+	end
+	local okCount,failCount = 0,0
+	local results = {}
+	local record = { time = os.time(),owner = creator.Label,objects = {} }
+	for index,job in jobs do
+		if isCancelled() then
+			for j = index,#jobs do
+				jobs[j].status("idle","Cancelled",0)
+			end
+			break
+		end
+		progress(index)
+		local g = job.group
+		local replacing = job.replace and g.assetId ~= nil
+		local targetId = g.assetId
+		local ok,err = pcall(function()
+			local model,merr,info = BuildModel(g,creator,job.replace,job.textures ~= false,function(text,frac)
+				job.status("working",text,frac * 0.9)
+			end)
+			if not model then
+				error(merr,0)
+			end
+			job.status("working",if replacing then "Publishing new version" else "Publishing model",0.92)
+			local p = Params(creator,g.assetName,job.description,{ IsPackage = false })
+			local success,value,uerr
+			if replacing then
+				success,value,uerr = Request(function()
+					return AssetService:CreateAssetVersionAsync(model,Enum.AssetType.Model,tonumber(targetId),p)
+				end)
+			else
+				success,value,uerr = Request(function()
+					return AssetService:CreateAssetAsync(model,Enum.AssetType.Model,p)
+				end)
+			end
+			if not success then
+				model:Destroy()
+				error(uerr,0)
+			end
+			local assetId = if replacing then targetId else tostring(value)
+			for _,id in g.ids do
+				local d = Scene.Desired[id]
+				if d then
+					d.m = assetId
+				end
+			end
+			g.assetId = assetId
+			Bridge.SetMeta({
+				ids = g.ids,
+				assetID = assetId,
+				creator = who,
+				meshes = info.ids.meshes,
+				textures = info.ids.textures,
+				anims = if next(info.animMeta) then info.animMeta else nil,
+			})
+			table.insert(results,{ group = g,model = model,parts = info.parts,assetId = assetId,job = job })
+			table.insert(record.objects,{
+				name = g.assetName,
+				count = #g.ids,
+				names = g.names,
+				model = assetId,
+				replaced = replacing,
+				meshes = info.meshes,
+				images = info.images,
+				surfaces = info.surfaces,
+				animations = info.anims,
+			})
+			job.status("done",if replacing then `Updated {assetId} · version {value}` else `Uploaded {assetId}`,1)
+			if job.done then
+				-- Structured result for the agent API
+				pcall(job.done,{
+					assetId = assetId,
+					version = if replacing then tonumber(value) else 1,
+					replaced = replacing,
+					meshes = info.meshes,
+					images = info.images,
+					animations = info.anims,
+					surfaces = info.surfaces,
+				})
+			end
+		end)
+		if ok then
+			okCount += 1
+		else
+			failCount += 1
+			job.status("failed",tostring(err),1)
+			Bridge.Log(`Upload failed for {g.display}: {err}`,true)
+		end
+	end
+	if #record.objects > 0 then
+		pcall(History.Add,record)
+	end
+	local placed,perr = pcall(Place,results)
+	if not placed then
+		Bridge.Log("Couldn't place uploaded copies: " .. tostring(perr),true)
+	end
+	local boxed,berr = pcall(Upload.PlaceGreyboxes)
+	if not boxed then
+		Bridge.Log("Couldn't place greyboxes: " .. tostring(berr),true)
+	end
+	for asset in held do
+		Store.Release("asset",asset)
+	end
+	Upload.Busy = false
+	Bridge.UploadFinished()
+	Bridge.Log(`Upload finished: {okCount} succeeded, {failCount} failed`)
+	return okCount,failCount
+end
+
+Upload.BaseName = BaseName
+Upload.GroupName = GroupName
+Upload.OUTPUT_NAME = OUTPUT_NAME
+
+return Upload
+]]></ProtectedString>
+				<string name="ScriptGuid">{64706C8D-E925-4617-BCD1-4F28AE03B38A}</string>
+				<BinaryString name="AttributesSerialize"/>
+				<SecurityCapabilities name="Capabilities">0</SecurityCapabilities>
+				<bool name="DefinesCapabilities">false</bool>
+				<string name="Name">Upload</string>
+				<int64 name="SourceAssetId">-1</int64>
+				<SharedString name="Tags">yuZpQdnvvUBOTYh1jqZ2cA==</SharedString>
+			</Properties>
+		</Item>
+		<Item class="Folder" referent="RBX54CE9C0FCFAD425FAA90395F41778AF1">
+			<Properties>
+				<Color3 name="IconTint">
+					<R>0</R>
+					<G>0</G>
+					<B>0</B>
+				</Color3>
+				<BinaryString name="AttributesSerialize"/>
+				<SecurityCapabilities name="Capabilities">0</SecurityCapabilities>
+				<bool name="DefinesCapabilities">false</bool>
+				<string name="Name">vendor</string>
+				<int64 name="SourceAssetId">-1</int64>
+				<SharedString name="Tags">yuZpQdnvvUBOTYh1jqZ2cA==</SharedString>
+			</Properties>
+			<Item class="ModuleScript" referent="RBX2A9A0735A8F440CFA29235E91A9650E2">
+				<Properties>
+					<Content name="LinkedSource"><null/></Content>
+					<ProtectedString name="Source"><![CDATA[--!native
+--!optimize 2
+
+local Types = require(script.Types)
+
+local chunkReaders = require(script.chunks)
+local crc32 = require(script.crc32)
+local zlib = require(script.zlib)
+
+local COLOR_TYPE_CHANNELS = {
+	[0] = 1,
+	[2] = 3,
+	[3] = 1,
+	[4] = 2,
+	[6] = 4,
+}
+
+local INTERLACE_ROW_START = { 0, 0, 4, 0, 2, 0, 1 }
+local INTERLACE_COL_START = { 0, 4, 0, 2, 0, 1, 0 }
+local INTERLACE_ROW_INCR = { 8, 8, 8, 4, 4, 2, 2 }
+local INTERLACE_COL_INCR = { 8, 8, 4, 4, 2, 2, 1 }
+
+-- https://github.com/Kampfkarren/selene/issues/584
+-- selene: allow(bad_string_escape)
+local SIGNATURE = "\x89PNG\x0D\x0A\x1A\x0A"
+
+export type PNG = Types.PNG
+
+export type DecodeOptions = {
+	allowIncorrectCRC: boolean?,
+}
+
+export type EncodeOptions = {
+	width: number,
+	height: number,
+}
+
+local function decode(buf: buffer, options: DecodeOptions?): PNG
+	local bufLen = buffer.len(buf)
+	assert(bufLen >= 8, "not a PNG")
+	assert(buffer.readstring(buf, 0, 8) == SIGNATURE, "not a PNG")
+
+	local chunks: { Types.Chunk } = table.create(3) -- minimal: IHDR, IDAT, IEND
+	local offset = 8
+
+	local skipCRC = options ~= nil and options.allowIncorrectCRC == true
+	repeat
+		local dataLength = bit32.byteswap(buffer.readu32(buf, offset))
+		local chunkType = buffer.readstring(buf, offset + 4, 4)
+		assert(string.match(chunkType, "%a%a%a%a"), `invalid chunk type {chunkType}`)
+
+		local dataOffset = offset + 8
+		local nextOffset = dataOffset + dataLength + 4
+		assert(nextOffset <= bufLen, `EOF while reading {chunkType} chunk`)
+
+		local chunkCode = bit32.byteswap(buffer.readu32(buf, nextOffset - 4))
+		local expectCode = crc32(buf, offset + 4, nextOffset - 5)
+		assert(skipCRC or chunkCode == expectCode, `incorrect checksum in {chunkType}`)
+
+		table.insert(chunks, {
+			type = chunkType,
+			offset = dataOffset,
+			length = dataLength,
+		})
+		offset = nextOffset
+	until offset >= bufLen
+	assert(offset == bufLen, "trailing data in file")
+
+	for _, chunk in chunks do
+		local t = chunk.type
+		if bit32.extract(string.byte(t, 1, 1), 5) == 0 then
+			if t ~= "IHDR" and t ~= "IDAT" and t ~= "PLTE" and t ~= "IEND" then
+				error(`unhandled critical chunk {t}`)
+			end
+		end
+	end
+
+	local header: Types.IHDRChunk
+	local headerChunk = chunks[1]
+	assert(headerChunk.type == "IHDR", "first chunk must be IHDR")
+	for i = 2, #chunks do
+		assert(chunks[i].type ~= "IHDR", "multiple IHDR chunks are not allowed")
+	end
+	header = chunkReaders.IHDR(buf, headerChunk)
+
+	local dataChunkIndex0 = -1
+	local dataChunkIndex1 = -1
+	local compressedDataLength = 0
+	for i, chunk in chunks do
+		if chunk.type == "IDAT" then
+			if dataChunkIndex0 < 0 then
+				dataChunkIndex0 = i
+			else
+				assert(i == dataChunkIndex1 + 1, "multiple IDAT chunks must be consecutive")
+			end
+			dataChunkIndex1 = i
+			compressedDataLength += chunk.length
+		end
+	end
+	assert(dataChunkIndex0 > 0, "no IDAT chunks")
+	assert(compressedDataLength > 0, "no image data in IDAT chunks")
+
+	local palette: Types.PLTEChunk?
+	local paletteChunkIndex = -1
+	for i, chunk in chunks do
+		if chunk.type == "PLTE" then
+			assert(not palette, "multiple PLTE chunks are not allowed")
+			assert(i < dataChunkIndex0, "PLTE not allowed after IDAT chunks")
+			assert(header.colorType ~= 0 and header.colorType ~= 4, "PLTE not allowed for color type")
+			palette = chunkReaders.PLTE(buf, chunk, header)
+			paletteChunkIndex = i
+		end
+	end
+	if header.colorType == 3 then
+		assert(palette ~= nil, "color type requires a PLTE chunk")
+	end
+
+	local transparencyData: Types.tRNSChunk?
+	for i, chunk in chunks do
+		if chunk.type == "tRNS" then
+			assert(transparencyData == nil, "multiple tRNS chunks are not allowed")
+			assert(i < dataChunkIndex0, "tRNS not allowed after IDAT chunks")
+			assert(not palette or i > paletteChunkIndex, "tRNS must be after PLTE")
+			assert(header.colorType ~= 4 and header.colorType ~= 6, "tRNS not allowed for color type")
+			transparencyData = chunkReaders.tRNS(buf, chunk, header, palette)
+		end
+	end
+
+	local finalChunk = chunks[#chunks]
+	assert(finalChunk.type == "IEND", "final chunk must be IEND")
+	assert(finalChunk.length == 0, "IEND chunk must be empty")
+	for i = 2, #chunks - 1 do
+		assert(chunks[i].type ~= "IEND", "multiple IEND chunks are not allowed")
+	end
+
+	local compressedData = buffer.create(compressedDataLength)
+	local compressedOffset = 0
+	for _, chunk in chunks do
+		if chunk.type == "IDAT" then
+			buffer.copy(compressedData, compressedOffset, buf, chunk.offset, chunk.length)
+			compressedOffset += chunk.length
+		end
+	end
+
+	local width = header.width
+	local height = header.height
+	local bitDepth = header.bitDepth
+	local colorType = header.colorType
+	local channels = COLOR_TYPE_CHANNELS[colorType]
+
+	local rawSize = 0
+	if not header.interlaced then
+		rawSize = height * (math.ceil(width * channels * bitDepth / 8) + 1)
+	else
+		for i = 1, 7 do
+			local w = math.ceil((width - INTERLACE_COL_START[i]) / INTERLACE_COL_INCR[i])
+			local h = math.ceil((height - INTERLACE_ROW_START[i]) / INTERLACE_ROW_INCR[i])
+			if w > 0 and h > 0 then
+				local scanlineSize = math.ceil(w * channels * bitDepth / 8) + 1
+				rawSize += h * scanlineSize
+			end
+		end
+	end
+
+	local paletteColors
+	if palette then
+		paletteColors = palette.colors
+	end
+
+	local rescale
+	if colorType ~= 3 and bitDepth < 8 then
+		rescale = 0xFF / (2 ^ bitDepth - 1)
+	end
+
+	local bpp = math.ceil(channels * bitDepth / 8)
+	local defaultAlpha = 2 ^ bitDepth - 1
+
+	local idx = 0
+	local working = buffer.create(rawSize)
+	local inflatedSize = zlib.inflate(compressedData, working)
+	assert(inflatedSize == rawSize, "decompressed data size mismatch")
+
+	local rgba8 = buffer.create(width * height * 4)
+
+	local alphaGray = if transparencyData then transparencyData.gray else -1
+	local alphaRed = if transparencyData then transparencyData.red else -1
+	local alphaGreen = if transparencyData then transparencyData.green else -1
+	local alphaBlue = if transparencyData then transparencyData.blue else -1
+
+	local function pass(sx: number, sy: number, dx: number, dy: number)
+		local w = math.ceil((width - sx) / dx)
+		local h = math.ceil((height - sy) / dy)
+		if w < 1 or h < 1 then
+			return
+		end
+
+		local scanlineSize = math.ceil(w * channels * bitDepth / 8)
+		local newIdx = idx
+
+		for y = 1, h do
+			local rowFilter = buffer.readu8(working, idx)
+			idx += 1
+
+			if rowFilter == 0 or (rowFilter == 2 and y == 1) then
+				idx += scanlineSize
+			elseif rowFilter == 1 then
+				for x = 1, scanlineSize do
+					local sub = if x <= bpp then 0 else buffer.readu8(working, idx - bpp)
+					local value = bit32.band(buffer.readu8(working, idx) + sub, 0xFF)
+					buffer.writeu8(working, idx, value)
+					idx += 1
+				end
+			elseif rowFilter == 2 then
+				for _ = 1, scanlineSize do
+					local up = buffer.readu8(working, idx - scanlineSize - 1)
+					local value = bit32.band(buffer.readu8(working, idx) + up, 0xFF)
+					buffer.writeu8(working, idx, value)
+					idx += 1
+				end
+			elseif rowFilter == 3 then
+				for x = 1, scanlineSize do
+					local sub = if x <= bpp then 0 else buffer.readu8(working, idx - bpp)
+					local up = if y == 1 then 0 else buffer.readu8(working, idx - scanlineSize - 1)
+					local value = bit32.band(buffer.readu8(working, idx) + bit32.rshift(sub + up, 1), 0xFF)
+					buffer.writeu8(working, idx, value)
+					idx += 1
+				end
+			elseif rowFilter == 4 then
+				for x = 1, scanlineSize do
+					local sub = if x <= bpp then 0 else buffer.readu8(working, idx - bpp)
+					local up = if y == 1 then 0 else buffer.readu8(working, idx - scanlineSize - 1)
+					local corner = if x <= bpp or y == 1
+						then 0
+						else buffer.readu8(working, idx - scanlineSize - bpp - 1)
+					local p0 = math.abs(up - corner)
+					local p1 = math.abs(sub - corner)
+					local p2 = math.abs(sub + up - 2 * corner)
+					local paeth = if p0 <= p1 and p0 <= p2 then sub elseif p1 <= p2 then up else corner
+					local value = bit32.band(buffer.readu8(working, idx) + paeth, 0xFF)
+					buffer.writeu8(working, idx, value)
+					idx += 1
+				end
+			else
+				error("invalid row filter")
+			end
+		end
+
+		local bit = 8
+		local function readValue()
+			local b = buffer.readu8(working, newIdx)
+			if bitDepth < 8 then
+				b = bit32.extract(b, bit - bitDepth, bitDepth)
+				bit -= bitDepth
+				if bit == 0 then
+					bit = 8
+					newIdx += 1
+				end
+			elseif bitDepth == 8 then
+				newIdx += 1
+			else
+				b = bit32.bor(bit32.lshift(b, 8), buffer.readu8(working, newIdx + 1))
+				newIdx += 2
+			end
+			return b
+		end
+
+		for y = 1, h do
+			newIdx += 1
+			if bit < 8 then
+				bit = 8
+				newIdx += 1
+			end
+
+			for x = 1, w do
+				local r, g, b, a
+
+				if colorType == 0 then
+					local gray = readValue()
+					r = gray
+					g = gray
+					b = gray
+					a = if gray == alphaGray then 0 else defaultAlpha
+				elseif colorType == 2 then
+					r = readValue()
+					g = readValue()
+					b = readValue()
+					a = if r == alphaRed and g == alphaGreen and b == alphaBlue then 0 else defaultAlpha
+				elseif colorType == 3 then
+					local color = paletteColors[readValue() + 1]
+					r = color.r
+					g = color.g
+					b = color.b
+					a = color.a
+				elseif colorType == 4 then
+					local gray = readValue()
+					r = gray
+					g = gray
+					b = gray
+					a = readValue()
+				elseif colorType == 6 then
+					r = readValue()
+					g = readValue()
+					b = readValue()
+					a = readValue()
+				end
+
+				local py = sy + (y - 1) * dy
+				local px = sx + (x - 1) * dx
+				local i = (py * width + px) * 4
+
+				if rescale then
+					r = math.round(r * rescale)
+					g = math.round(g * rescale)
+					b = math.round(b * rescale)
+					a = math.round(a * rescale)
+				elseif bitDepth == 16 then
+					r = bit32.rshift(r, 8)
+					g = bit32.rshift(g, 8)
+					b = bit32.rshift(b, 8)
+					a = bit32.rshift(a, 8)
+				end
+
+				buffer.writeu32(rgba8, i, bit32.bor(bit32.lshift(a, 24), bit32.lshift(b, 16), bit32.lshift(g, 8), r))
+			end
+		end
+	end
+
+	if not header.interlaced then
+		pass(0, 0, 1, 1)
+	else
+		for i = 1, 7 do
+			pass(INTERLACE_COL_START[i], INTERLACE_ROW_START[i], INTERLACE_COL_INCR[i], INTERLACE_ROW_INCR[i])
+		end
+	end
+
+	local function readPixel(x: number, y: number)
+		assert(x >= 1 and x <= width and y >= 1 and y <= height, "pixel out of range")
+
+		local i = ((y - 1) * width + x - 1) * 4
+		return buffer.readu8(rgba8, i),
+			buffer.readu8(rgba8, i + 1),
+			buffer.readu8(rgba8, i + 2),
+			buffer.readu8(rgba8, i + 3)
+	end
+
+	return {
+		width = width,
+		height = height,
+		pixels = rgba8,
+		readPixel = readPixel,
+	}
+end
+
+local function encode(pixels: buffer, options: EncodeOptions): buffer
+	local width = options.width
+	local height = options.height
+
+	local dataSize = buffer.len(pixels)
+	local expectSize = width * height * 4
+	assert(dataSize == expectSize, `expected {expectSize} bytes, got {dataSize} bytes`)
+
+	local imageDataRowSize = width * 4 + 1
+	local imageData = buffer.create(height * imageDataRowSize)
+	for row = 0, height - 1 do
+		local sourceOffset = row * width * 4
+		local targetOffset = row * imageDataRowSize
+		buffer.writeu8(imageData, targetOffset, 0) -- filter method = 0
+		buffer.copy(imageData, targetOffset + 1, pixels, sourceOffset, 4 * width)
+	end
+
+	local imageDataDeflated, imageDataDeflatedLength = zlib.deflate(imageData)
+	local outputLength = 8 -- signature
+		+ 25 -- IHDR
+		+ (8 + imageDataDeflatedLength + 4) -- IDAT
+		+ 12 -- IEND
+
+	local output = buffer.create(outputLength)
+	buffer.writestring(output, 0, SIGNATURE)
+
+	-- IHDR
+	buffer.writeu32(output, 8, bit32.byteswap(13)) -- chunk length
+	buffer.writestring(output, 12, "IHDR")
+	buffer.writeu32(output, 16, bit32.byteswap(width))
+	buffer.writeu32(output, 20, bit32.byteswap(height))
+	buffer.writeu8(output, 24, 8) -- 8-bit depth
+	buffer.writeu8(output, 25, 6) -- rgba color
+	buffer.writeu8(output, 26, 0) -- deflate compression
+	buffer.writeu8(output, 27, 0) -- adaptive filtering
+	buffer.writeu8(output, 28, 0) -- non-interlaced
+	buffer.writeu32(output, 29, bit32.byteswap(crc32(output, 12, 28)))
+
+	-- IDAT
+	buffer.writeu32(output, 33, bit32.byteswap(imageDataDeflatedLength))
+	buffer.writestring(output, 37, "IDAT")
+	buffer.copy(output, 41, imageDataDeflated, 0, imageDataDeflatedLength)
+	local x = 41 + imageDataDeflatedLength
+	buffer.writeu32(output, x, bit32.byteswap(crc32(output, 37, x - 1)))
+
+	-- IEND
+	buffer.writeu32(output, x + 4, 0)
+	buffer.writestring(output, x + 8, "IEND")
+	buffer.writeu32(output, x + 12, 0x826042AE)
+
+	return output
+end
+
+return {
+	decode = decode,
+	encode = encode,
+}
+]]></ProtectedString>
+					<string name="ScriptGuid">{21DB43E8-3C22-413B-B0F9-B2E2171493C9}</string>
+					<BinaryString name="AttributesSerialize"/>
+					<SecurityCapabilities name="Capabilities">0</SecurityCapabilities>
+					<bool name="DefinesCapabilities">false</bool>
+					<string name="Name">png</string>
+					<int64 name="SourceAssetId">-1</int64>
+					<SharedString name="Tags">yuZpQdnvvUBOTYh1jqZ2cA==</SharedString>
+				</Properties>
+				<Item class="ModuleScript" referent="RBXC0A088530CF341E58A51C54C54DA12CB">
+					<Properties>
+						<Content name="LinkedSource"><null/></Content>
+						<ProtectedString name="Source"><![CDATA[export type PNG = {
+	width: number,
+	height: number,
+	pixels: buffer,
+	readPixel: (x: number, y: number) -> (number, number, number, number),
+}
+
+export type Chunk = {
+	type: string,
+	offset: number,
+	length: number,
+}
+
+export type IHDRChunk = {
+	width: number,
+	height: number,
+	bitDepth: number,
+	colorType: number,
+	interlaced: boolean,
+}
+
+type PaletteColor = {
+	r: number,
+	g: number,
+	b: number,
+	a: number,
+}
+
+export type PLTEChunk = {
+	colors: { PaletteColor },
+}
+
+export type tRNSChunk = {
+	gray: number,
+	red: number,
+	green: number,
+	blue: number,
+}
+
+return {}
+]]></ProtectedString>
+						<string name="ScriptGuid">{588C231E-26B1-45A8-AD5F-6AEAC091C8F6}</string>
+						<BinaryString name="AttributesSerialize"/>
+						<SecurityCapabilities name="Capabilities">0</SecurityCapabilities>
+						<bool name="DefinesCapabilities">false</bool>
+						<string name="Name">Types</string>
+						<int64 name="SourceAssetId">-1</int64>
+						<SharedString name="Tags">yuZpQdnvvUBOTYh1jqZ2cA==</SharedString>
+					</Properties>
+				</Item>
+				<Item class="ModuleScript" referent="RBX962EF740329D4886ACBCF35F04524FAF">
+					<Properties>
+						<Content name="LinkedSource"><null/></Content>
+						<ProtectedString name="Source"><![CDATA[return {
+	IHDR = require(script.IHDR),
+	PLTE = require(script.PLTE),
+	tRNS = require(script.tRNS),
+}
+]]></ProtectedString>
+						<string name="ScriptGuid">{DC30593C-AB02-4A70-A935-08EA673B08F9}</string>
+						<BinaryString name="AttributesSerialize"/>
+						<SecurityCapabilities name="Capabilities">0</SecurityCapabilities>
+						<bool name="DefinesCapabilities">false</bool>
+						<string name="Name">chunks</string>
+						<int64 name="SourceAssetId">-1</int64>
+						<SharedString name="Tags">yuZpQdnvvUBOTYh1jqZ2cA==</SharedString>
+					</Properties>
+					<Item class="ModuleScript" referent="RBXCB5550CB434846C285130259489F6C5A">
+						<Properties>
+							<Content name="LinkedSource"><null/></Content>
+							<ProtectedString name="Source"><![CDATA[local Types = require(script.Parent.Parent.Types)
+
+local COLOR_TYPE_BIT_DEPTH = {
+	[0] = { 1, 2, 4, 8, 16 },
+	[2] = { 8, 16 },
+	[3] = { 1, 2, 4, 8 },
+	[4] = { 8, 16 },
+	[6] = { 8, 16 },
+}
+
+local function read(buf: buffer, chunk: Types.Chunk): Types.IHDRChunk
+	assert(chunk.length == 13, "IHDR data must be 13 bytes")
+
+	local offset = chunk.offset
+
+	local width = bit32.byteswap(buffer.readu32(buf, offset))
+	local height = bit32.byteswap(buffer.readu32(buf, offset + 4))
+	local bitDepth = buffer.readu8(buf, offset + 8)
+	local colorType = buffer.readu8(buf, offset + 9)
+	local compression = buffer.readu8(buf, offset + 10)
+	local filter = buffer.readu8(buf, offset + 11)
+	local interlace = buffer.readu8(buf, offset + 12)
+
+	assert(width > 0 and width <= 2 ^ 31 and height > 0 and height <= 2 ^ 31, "invalid dimensions")
+	assert(compression == 0, "invalid compression method")
+	assert(filter == 0, "invalid filter method")
+	assert(interlace == 0 or interlace == 1, "invalid interlace method")
+
+	local allowedBitDepth = COLOR_TYPE_BIT_DEPTH[colorType]
+	assert(allowedBitDepth ~= nil, "invalid color type")
+	assert(table.find(allowedBitDepth, bitDepth) ~= nil, "invalid bit depth")
+
+	return {
+		width = width,
+		height = height,
+		bitDepth = bitDepth,
+		colorType = colorType,
+		interlaced = interlace == 1,
+	}
+end
+
+return read
+]]></ProtectedString>
+							<string name="ScriptGuid">{D4BD8832-6E47-4AF2-82F8-35930A7977CE}</string>
+							<BinaryString name="AttributesSerialize"/>
+							<SecurityCapabilities name="Capabilities">0</SecurityCapabilities>
+							<bool name="DefinesCapabilities">false</bool>
+							<string name="Name">IHDR</string>
+							<int64 name="SourceAssetId">-1</int64>
+							<SharedString name="Tags">yuZpQdnvvUBOTYh1jqZ2cA==</SharedString>
+						</Properties>
+					</Item>
+					<Item class="ModuleScript" referent="RBX531E15B729B747248DF6C1A185A68F2A">
+						<Properties>
+							<Content name="LinkedSource"><null/></Content>
+							<ProtectedString name="Source"><![CDATA[local Types = require(script.Parent.Parent.Types)
+
+local function read(buf: buffer, chunk: Types.Chunk, header: Types.IHDRChunk): Types.PLTEChunk
+	assert(chunk.length % 3 == 0, "malformed PLTE chunk")
+
+	local count = chunk.length / 3
+	assert(count > 0, "no entries in PLTE")
+	assert(count <= 256, "too many entries in PLTE")
+	assert(count <= 2 ^ header.bitDepth, "too many entries in PLTE for bit depth")
+
+	local colors = table.create(count)
+	local offset = chunk.offset
+
+	for i = 1, count do
+		colors[i] = {
+			r = buffer.readu8(buf, offset),
+			g = buffer.readu8(buf, offset + 1),
+			b = buffer.readu8(buf, offset + 2),
+			a = 255,
+		}
+		offset += 3
+	end
+
+	return {
+		colors = colors,
+	}
+end
+
+return read
+]]></ProtectedString>
+							<string name="ScriptGuid">{AC2BA159-8268-4547-BFF5-F730BDDA7E98}</string>
+							<BinaryString name="AttributesSerialize"/>
+							<SecurityCapabilities name="Capabilities">0</SecurityCapabilities>
+							<bool name="DefinesCapabilities">false</bool>
+							<string name="Name">PLTE</string>
+							<int64 name="SourceAssetId">-1</int64>
+							<SharedString name="Tags">yuZpQdnvvUBOTYh1jqZ2cA==</SharedString>
+						</Properties>
+					</Item>
+					<Item class="ModuleScript" referent="RBX520E16B10CAB463A9EC5998F886CAF8E">
+						<Properties>
+							<Content name="LinkedSource"><null/></Content>
+							<ProtectedString name="Source"><![CDATA[local Types = require(script.Parent.Parent.Types)
+
+local function readU16(buf: buffer, offset: number, depth: number)
+	return bit32.extract(
+		bit32.bor(bit32.lshift(buffer.readu8(buf, offset), 8), buffer.readu8(buf, offset + 1)),
+		0,
+		depth
+	)
+end
+
+local function read(
+	buf: buffer,
+	chunk: Types.Chunk,
+	header: Types.IHDRChunk,
+	palette: Types.PLTEChunk?
+): Types.tRNSChunk
+	local gray = -1
+	local red = -1
+	local green = -1
+	local blue = -1
+
+	if header.colorType == 0 then
+		assert(chunk.length == 2, "invalid tRNS length for color type")
+		gray = readU16(buf, chunk.offset, header.bitDepth)
+	elseif header.colorType == 2 then
+		assert(chunk.length == 6, "invalid tRNS length for color type")
+		red = readU16(buf, chunk.offset, header.bitDepth)
+		green = readU16(buf, chunk.offset + 2, header.bitDepth)
+		blue = readU16(buf, chunk.offset + 4, header.bitDepth)
+	else
+		local count = chunk.length -- 1 byte per transparency entry
+		assert(palette, "tRNS requires PLTE for color type")
+		assert(count <= #palette.colors, "tRNS specified too many PLTE alphas")
+		for i = 1, count do
+			palette.colors[i].a = buffer.readu8(buf, chunk.offset + i - 1)
+		end
+	end
+
+	return {
+		gray = gray,
+		red = red,
+		green = green,
+		blue = blue,
+	}
+end
+
+return read
+]]></ProtectedString>
+							<string name="ScriptGuid">{6E529DE6-EB0D-43F5-A1D7-0C8082843239}</string>
+							<BinaryString name="AttributesSerialize"/>
+							<SecurityCapabilities name="Capabilities">0</SecurityCapabilities>
+							<bool name="DefinesCapabilities">false</bool>
+							<string name="Name">tRNS</string>
+							<int64 name="SourceAssetId">-1</int64>
+							<SharedString name="Tags">yuZpQdnvvUBOTYh1jqZ2cA==</SharedString>
+						</Properties>
+					</Item>
+				</Item>
+				<Item class="ModuleScript" referent="RBXAA6F54078C1D4614B5A1B72939D146CC">
+					<Properties>
+						<Content name="LinkedSource"><null/></Content>
+						<ProtectedString name="Source"><![CDATA[--!native
+--!optimize 2
+
+-- stylua: ignore
+local lookup = {
+	0x00000000, 0x77073096, 0xEE0E612C, 0x990951BA, 0x076DC419, 0x706AF48F, 0xE963A535, 0x9E6495A3,
+	0x0EDB8832, 0x79DCB8A4, 0xE0D5E91E, 0x97D2D988, 0x09B64C2B, 0x7EB17CBD, 0xE7B82D07, 0x90BF1D91,
+	0x1DB71064, 0x6AB020F2, 0xF3B97148, 0x84BE41DE, 0x1ADAD47D, 0x6DDDE4EB, 0xF4D4B551, 0x83D385C7,
+	0x136C9856, 0x646BA8C0, 0xFD62F97A, 0x8A65C9EC, 0x14015C4F, 0x63066CD9, 0xFA0F3D63, 0x8D080DF5,
+	0x3B6E20C8, 0x4C69105E, 0xD56041E4, 0xA2677172, 0x3C03E4D1, 0x4B04D447, 0xD20D85FD, 0xA50AB56B,
+	0x35B5A8FA, 0x42B2986C, 0xDBBBC9D6, 0xACBCF940, 0x32D86CE3, 0x45DF5C75, 0xDCD60DCF, 0xABD13D59,
+	0x26D930AC, 0x51DE003A, 0xC8D75180, 0xBFD06116, 0x21B4F4B5, 0x56B3C423, 0xCFBA9599, 0xB8BDA50F,
+	0x2802B89E, 0x5F058808, 0xC60CD9B2, 0xB10BE924, 0x2F6F7C87, 0x58684C11, 0xC1611DAB, 0xB6662D3D,
+	0x76DC4190, 0x01DB7106, 0x98D220BC, 0xEFD5102A, 0x71B18589, 0x06B6B51F, 0x9FBFE4A5, 0xE8B8D433,
+	0x7807C9A2, 0x0F00F934, 0x9609A88E, 0xE10E9818, 0x7F6A0DBB, 0x086D3D2D, 0x91646C97, 0xE6635C01,
+	0x6B6B51F4, 0x1C6C6162, 0x856530D8, 0xF262004E, 0x6C0695ED, 0x1B01A57B, 0x8208F4C1, 0xF50FC457,
+	0x65B0D9C6, 0x12B7E950, 0x8BBEB8EA, 0xFCB9887C, 0x62DD1DDF, 0x15DA2D49, 0x8CD37CF3, 0xFBD44C65,
+	0x4DB26158, 0x3AB551CE, 0xA3BC0074, 0xD4BB30E2, 0x4ADFA541, 0x3DD895D7, 0xA4D1C46D, 0xD3D6F4FB,
+	0x4369E96A, 0x346ED9FC, 0xAD678846, 0xDA60B8D0, 0x44042D73, 0x33031DE5, 0xAA0A4C5F, 0xDD0D7CC9,
+	0x5005713C, 0x270241AA, 0xBE0B1010, 0xC90C2086, 0x5768B525, 0x206F85B3, 0xB966D409, 0xCE61E49F,
+	0x5EDEF90E, 0x29D9C998, 0xB0D09822, 0xC7D7A8B4, 0x59B33D17, 0x2EB40D81, 0xB7BD5C3B, 0xC0BA6CAD,
+	0xEDB88320, 0x9ABFB3B6, 0x03B6E20C, 0x74B1D29A, 0xEAD54739, 0x9DD277AF, 0x04DB2615, 0x73DC1683,
+	0xE3630B12, 0x94643B84, 0x0D6D6A3E, 0x7A6A5AA8, 0xE40ECF0B, 0x9309FF9D, 0x0A00AE27, 0x7D079EB1,
+	0xF00F9344, 0x8708A3D2, 0x1E01F268, 0x6906C2FE, 0xF762575D, 0x806567CB, 0x196C3671, 0x6E6B06E7,
+	0xFED41B76, 0x89D32BE0, 0x10DA7A5A, 0x67DD4ACC, 0xF9B9DF6F, 0x8EBEEFF9, 0x17B7BE43, 0x60B08ED5,
+	0xD6D6A3E8, 0xA1D1937E, 0x38D8C2C4, 0x4FDFF252, 0xD1BB67F1, 0xA6BC5767, 0x3FB506DD, 0x48B2364B,
+	0xD80D2BDA, 0xAF0A1B4C, 0x36034AF6, 0x41047A60, 0xDF60EFC3, 0xA867DF55, 0x316E8EEF, 0x4669BE79,
+	0xCB61B38C, 0xBC66831A, 0x256FD2A0, 0x5268E236, 0xCC0C7795, 0xBB0B4703, 0x220216B9, 0x5505262F,
+	0xC5BA3BBE, 0xB2BD0B28, 0x2BB45A92, 0x5CB36A04, 0xC2D7FFA7, 0xB5D0CF31, 0x2CD99E8B, 0x5BDEAE1D,
+	0x9B64C2B0, 0xEC63F226, 0x756AA39C, 0x026D930A, 0x9C0906A9, 0xEB0E363F, 0x72076785, 0x05005713,
+	0x95BF4A82, 0xE2B87A14, 0x7BB12BAE, 0x0CB61B38, 0x92D28E9B, 0xE5D5BE0D, 0x7CDCEFB7, 0x0BDBDF21,
+	0x86D3D2D4, 0xF1D4E242, 0x68DDB3F8, 0x1FDA836E, 0x81BE16CD, 0xF6B9265B, 0x6FB077E1, 0x18B74777,
+	0x88085AE6, 0xFF0F6A70, 0x66063BCA, 0x11010B5C, 0x8F659EFF, 0xF862AE69, 0x616BFFD3, 0x166CCF45,
+	0xA00AE278, 0xD70DD2EE, 0x4E048354, 0x3903B3C2, 0xA7672661, 0xD06016F7, 0x4969474D, 0x3E6E77DB,
+	0xAED16A4A, 0xD9D65ADC, 0x40DF0B66, 0x37D83BF0, 0xA9BCAE53, 0xDEBB9EC5, 0x47B2CF7F, 0x30B5FFE9,
+	0xBDBDF21C, 0xCABAC28A, 0x53B39330, 0x24B4A3A6, 0xBAD03605, 0xCDD70693, 0x54DE5729, 0x23D967BF,
+	0xB3667A2E, 0xC4614AB8, 0x5D681B02, 0x2A6F2B94, 0xB40BBE37, 0xC30C8EA1, 0x5A05DF1B, 0x2D02EF8D,
+}
+
+local function crc32(buf: buffer, i: number, j: number)
+	local code = 0xFFFFFFFF
+	for k = i, j do
+		code = bit32.bxor(bit32.rshift(code, 8), lookup[bit32.bxor(bit32.band(code, 0xFF), buffer.readu8(buf, k)) + 1])
+	end
+	return bit32.bxor(code, 0xFFFFFFFF)
+end
+
+return crc32
+]]></ProtectedString>
+						<string name="ScriptGuid">{83930A08-D0DD-4CA6-B3C2-93CD05606B6E}</string>
+						<BinaryString name="AttributesSerialize"/>
+						<SecurityCapabilities name="Capabilities">0</SecurityCapabilities>
+						<bool name="DefinesCapabilities">false</bool>
+						<string name="Name">crc32</string>
+						<int64 name="SourceAssetId">-1</int64>
+						<SharedString name="Tags">yuZpQdnvvUBOTYh1jqZ2cA==</SharedString>
+					</Properties>
+				</Item>
+				<Item class="ModuleScript" referent="RBXC97054727D6649748B24CC949FF98CA3">
+					<Properties>
+						<Content name="LinkedSource"><null/></Content>
+						<ProtectedString name="Source"><![CDATA[--!native
+--!optimize 2
+
+local MAX_BITS = 15
+
+-- stylua: ignore
+local LIT_LEN = {
+	3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131,
+	163, 195, 227, 258
+}
+
+-- stylua: ignore
+local LIT_EXTRA = {
+	1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0,
+}
+
+-- stylua: ignore
+local DIST_OFF = {
+	1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537, 2049,
+	3073, 4097, 6145, 8193, 12289, 16385, 24577
+}
+
+-- stylua: ignore
+local DIST_EXTRA = {
+	0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13
+}
+
+-- stylua: ignore
+local LEN_ORDER = {
+	16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15
+}
+
+-- stylua: ignore
+local FIXED_LIT = {
+	8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8,
+	8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8,
+	8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8,
+	8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8,
+	8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9,
+	9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9,
+	9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9,
+	9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9,
+	7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 8, 8, 8, 8, 8, 8, 8, 8
+}
+
+local WINDOW_LOOKAHEAD = 258
+local WINDOW_SEARCH = 0x8000 - WINDOW_LOOKAHEAD
+
+local MAX_CHAIN_NODES = 50_000
+local MAX_CHAIN_SEARCH = 12
+local MAX_MATCH_LENGTH = 96
+local DEFLATE_BLOCK_SIZE = 0x8000
+
+type HuffmanTable = { number }
+
+local function createHuffmanTable(lengths: { number }): (HuffmanTable, { number }, { number })
+	local lengthCount = table.create(MAX_BITS, 0)
+	lengthCount[0] = 0
+	for _, length in lengths do
+		if length > 0 then
+			lengthCount[length] = (lengthCount[length] or 0) + 1
+		end
+	end
+
+	local lastCode = 1
+	local nextCode = table.create(MAX_BITS)
+	for bits = 1, MAX_BITS do
+		lastCode = bit32.lshift(lastCode + lengthCount[bits - 1], 1)
+		nextCode[bits] = lastCode
+	end
+
+	local mapping = {}
+	local codeValues = {}
+	local codeLengths = {}
+	for i, length in lengths do
+		if length > 0 then
+			mapping[nextCode[length]] = i - 1
+			codeValues[i - 1] = bit32.extract(nextCode[length], 0, length)
+			codeLengths[i - 1] = length
+			nextCode[length] += 1
+		end
+	end
+
+	return mapping, codeValues, codeLengths
+end
+
+local cachedLitValues = {}
+local cachedLitExtraValues = {}
+local cachedLitExtraBits = {}
+for length = 3, 258 do
+	local idx
+	for i = #LIT_LEN, 1, -1 do
+		if length >= LIT_LEN[i] then
+			idx = i
+			break
+		end
+	end
+	cachedLitValues[length] = 0x100 + idx
+	cachedLitExtraValues[length] = length - LIT_LEN[idx]
+	cachedLitExtraBits[length] = LIT_EXTRA[idx - 8] or 0
+end
+
+local cachedDistIndices = {}
+for distance = 1, 1024 do
+	local distIdx
+	for i = #DIST_OFF, 1, -1 do
+		if distance >= DIST_OFF[i] then
+			distIdx = i
+			break
+		end
+	end
+	cachedDistIndices[distance] = distIdx
+end
+
+local fixedLitTable, fixedLitCodeValues, fixedLitCodeLengths = createHuffmanTable(FIXED_LIT)
+local fixedDistTable, fixedDistCodeValues, fixedDistCodeLengths = createHuffmanTable(table.create(32, 5))
+
+local function getStoreSize(blockSize: number)
+	return math.ceil(blockSize / DEFLATE_BLOCK_SIZE) * 5 + blockSize
+end
+
+local function getDistIdx(distance: number)
+	return if distance < 1025
+		then cachedDistIndices[distance]
+		elseif distance < 1537 then 21
+		elseif distance < 2049 then 22
+		elseif distance < 3073 then 23
+		elseif distance < 4097 then 24
+		elseif distance < 6145 then 25
+		elseif distance < 8193 then 26
+		elseif distance < 12289 then 27
+		elseif distance < 16385 then 28
+		elseif distance < 24577 then 29
+		else 30
+end
+
+-- zlib adler32 applies modulo every 5552 cycles to keep s0 and s1 inside the 32-bit limit
+-- however, using doubles allows us to wait >8.4m cycles in the worst case
+local function adler32(input: buffer, offset: number, length: number): number
+	local s0 = 1
+	local s1 = 0
+	local count = 0
+	for i = offset, offset + length - 1 do
+		s0 += buffer.readu8(input, i)
+		s1 += s0
+		count += 1
+		if count == 8_400_000 then
+			s0 %= 65521
+			s1 %= 65521
+			count = 0
+		end
+	end
+	return bit32.bor(bit32.lshift(s1 % 65521, 16), s0 % 65521)
+end
+
+local function inflate(input: buffer, output: buffer): number
+	local header0 = buffer.readu8(input, 0)
+	local header1 = buffer.readu8(input, 1)
+	assert(bit32.extract(header0, 0, 4) == 8, "invalid zlib comp method")
+	assert(bit32.extract(header0, 4, 4) <= 7, "invalid zlib window size")
+	assert(bit32.extract(header1, 5, 1) == 0, "preset dictionary is not allowed")
+	assert(bit32.bor(bit32.lshift(header0, 8), header1) % 31 == 0, "zlib header sum mismatch")
+
+	local readOffset = 2
+	local readOffsetBit = 0
+
+	local function readBit()
+		local bit = bit32.extract(buffer.readu8(input, readOffset), readOffsetBit)
+		readOffsetBit += 1
+		if readOffsetBit == 8 then
+			readOffsetBit = 0
+			readOffset += 1
+		end
+		return bit
+	end
+
+	local function readBits(n: number)
+		local bits = buffer.readbits(input, readOffset * 8 + readOffsetBit, n)
+		readOffsetBit += n
+		readOffset += bit32.rshift(readOffsetBit, 3)
+		readOffsetBit = bit32.band(readOffsetBit, 0b111)
+		return bits
+	end
+
+	local function readHuffmanTable(huffmanTable: HuffmanTable): number
+		local code = 2 + readBit()
+		while not huffmanTable[code] do
+			code = 2 * code + readBit()
+		end
+		return huffmanTable[code]
+	end
+
+	local writeOffset = 0
+
+	repeat
+		local bfinal = readBit()
+		local btype = readBits(2)
+		assert(btype ~= 0b11, "reserved btype")
+
+		if btype == 0b00 then
+			if readOffsetBit > 0 then
+				readOffset += 1
+				readOffsetBit = 0
+			end
+			local len = buffer.readu16(input, readOffset)
+			assert(bit32.bxor(len, buffer.readu16(input, readOffset + 2)) == 0xFFFF, "len ~= nlen")
+			readOffset += 4
+			buffer.copy(output, writeOffset, input, readOffset, len)
+			writeOffset += len
+			readOffset += len
+		else
+			local litTable = fixedLitTable
+			local distTable = fixedDistTable
+
+			if btype == 0b10 then
+				local litsCount = readBits(5) + 257
+				local distsCount = readBits(5) + 1
+				local codesCount = readBits(4) + 4
+
+				local codeLengths = table.create(19, 0)
+				for i = 1, codesCount do
+					codeLengths[LEN_ORDER[i] + 1] = readBits(3)
+				end
+				local codeLengthsTable = createHuffmanTable(codeLengths)
+
+				local litLengths = table.create(litsCount)
+				local litLength
+				repeat
+					local code = readHuffmanTable(codeLengthsTable)
+					local repeatCount = 1
+					if code <= 15 then
+						litLength = code
+					elseif code == 16 then
+						repeatCount = readBits(2) + 3
+					elseif code == 17 then
+						litLength = 0
+						repeatCount = readBits(3) + 3
+					elseif code == 18 then
+						litLength = 0
+						repeatCount = readBits(7) + 11
+					end
+					for _ = 1, repeatCount do
+						table.insert(litLengths, litLength)
+					end
+				until #litLengths >= litsCount
+				litTable = createHuffmanTable(litLengths)
+
+				local distLengths = table.create(distsCount)
+				local distLength
+				repeat
+					local code = readHuffmanTable(codeLengthsTable)
+					local repeatCount = 1
+					if code <= 15 then
+						distLength = code
+					elseif code == 16 then
+						repeatCount = readBits(2) + 3
+					elseif code == 17 then
+						distLength = 0
+						repeatCount = readBits(3) + 3
+					elseif code == 18 then
+						distLength = 0
+						repeatCount = readBits(7) + 11
+					end
+					for _ = 1, repeatCount do
+						table.insert(distLengths, distLength)
+					end
+				until #distLengths >= distsCount
+				distTable = createHuffmanTable(distLengths)
+			end
+
+			repeat
+				local v = readHuffmanTable(litTable)
+				if v < 0x100 then
+					buffer.writeu8(output, writeOffset, v)
+					writeOffset += 1
+				elseif v > 0x100 then
+					local len = LIT_LEN[v - 0x100]
+					if v > 0x10C then
+						len += readBits(LIT_EXTRA[v - 0x108])
+					elseif v > 0x108 then
+						len += readBit()
+					end
+
+					local d = readHuffmanTable(distTable)
+					local dist = DIST_OFF[d + 1]
+					if d > 5 then
+						dist += readBits(DIST_EXTRA[d])
+					elseif d > 3 then
+						dist += readBit()
+					end
+
+					if len <= dist then
+						buffer.copy(output, writeOffset, output, writeOffset - dist, len)
+						writeOffset += len
+					else
+						repeat
+							local size = math.min(len, dist)
+							buffer.copy(output, writeOffset, output, writeOffset - dist, size)
+							writeOffset += size
+							len -= size
+							dist += size
+						until len == 0
+					end
+				end
+			until v == 0x100
+		end
+	until bfinal == 0b1
+
+	if readOffsetBit > 0 then
+		readOffsetBit = 0
+		readOffset += 1
+	end
+
+	assert(
+		adler32(output, 0, buffer.len(output)) == bit32.byteswap(buffer.readu32(input, readOffset)),
+		"adler-32 checksum mismatch"
+	)
+
+	return writeOffset
+end
+
+local function deflate(input: buffer): (buffer, number)
+	-- upper bound: all data as uncompressed blocks + 6 zlib bytes
+	local inputSize = buffer.len(input)
+	local output = buffer.create(getStoreSize(inputSize) + 6)
+
+	-- flevel (1 = fast), dict (0 = false), checks, window (7 = 32k), method (8 = deflate)
+	buffer.writeu16(output, 0, 0b01_0_11110_0111_1000)
+
+	local writeOffset = 2
+	local writeOffsetBits = 0
+
+	local function writeBits(n: number, width: number)
+		buffer.writebits(output, writeOffset * 8 + writeOffsetBits, width, n)
+		writeOffsetBits += width
+		writeOffset += bit32.rshift(writeOffsetBits, 3)
+		writeOffsetBits = bit32.band(writeOffsetBits, 0b111)
+	end
+
+	-- https://graphics.stanford.edu/~seander/bithacks.html
+	local function writeHuffmanBits(n: number, w: number)
+		n = bit32.bor(bit32.band(bit32.rshift(n, 1), 0x55555555), bit32.band(bit32.lshift(n, 1), 0xAAAAAAAA))
+		n = bit32.bor(bit32.band(bit32.rshift(n, 2), 0x33333333), bit32.band(bit32.lshift(n, 2), 0xCCCCCCCC))
+		n = bit32.bor(bit32.band(bit32.rshift(n, 4), 0x0F0F0F0F), bit32.band(bit32.lshift(n, 4), 0xF0F0F0F0))
+		n = bit32.bor(bit32.band(bit32.rshift(n, 8), 0x00FF00FF), bit32.band(bit32.lshift(n, 8), 0xFF00FF00))
+		n = bit32.bor(bit32.rshift(n, 16), bit32.lshift(n, 16))
+		n = bit32.band(bit32.rshift(n, 32 - w), bit32.lshift(1, w) - 1)
+		writeBits(n, w)
+	end
+
+	local function writeLitOrLen(value: number)
+		writeHuffmanBits(fixedLitCodeValues[value], fixedLitCodeLengths[value])
+	end
+
+	local function writeBackRef(distance: number, length: number)
+		writeLitOrLen(cachedLitValues[length])
+		if length > 10 then
+			writeBits(cachedLitExtraValues[length], cachedLitExtraBits[length])
+		end
+		local distIdx = getDistIdx(distance)
+		writeHuffmanBits(fixedDistCodeValues[distIdx - 1], fixedDistCodeLengths[distIdx - 1])
+		if distIdx > 3 then
+			writeBits(distance - DIST_OFF[distIdx], DIST_EXTRA[distIdx - 1])
+		end
+	end
+
+	local function getLitOrLenSize(value: number)
+		return fixedLitCodeLengths[value]
+	end
+
+	local function getBackRefSize(distance: number, length: number)
+		local distIdx = getDistIdx(distance)
+		return getLitOrLenSize(cachedLitValues[length])
+			+ cachedLitExtraBits[length]
+			+ fixedDistCodeLengths[distIdx - 1]
+			+ (DIST_EXTRA[distIdx - 1] or 0)
+	end
+
+	local offsets = {}
+	local nexts = {}
+	local heads = {}
+	local nodeCount = 0
+
+	local function insertNode(offset: number, nextIndex: number)
+		nodeCount += 1
+		offsets[nodeCount] = offset
+		nexts[nodeCount] = nextIndex
+		return nodeCount
+	end
+
+	local function clearTables()
+		table.clear(offsets)
+		table.clear(nexts)
+		table.clear(heads)
+		nodeCount = 0
+	end
+
+	for startReadOffset = 0, inputSize - 1, DEFLATE_BLOCK_SIZE do
+		local huffmanSizeBits = 0
+
+		local nextBlockReadOffset = math.min(inputSize, startReadOffset + DEFLATE_BLOCK_SIZE)
+		local readOffset = startReadOffset
+
+		local tokens: { vector } = {}
+		while readOffset < nextBlockReadOffset - 3 do
+			local hash = bit32.band(buffer.readu32(input, readOffset), 0xFFFFFF)
+			local newNodeIndex = insertNode(readOffset, heads[hash] or 0)
+			heads[hash] = newNodeIndex
+
+			local bestLength = 0
+			local bestOffset = -1
+
+			local chainCount = 0
+			local nodeIndex = nexts[newNodeIndex]
+			while
+				nodeIndex
+				and (offsets[nodeIndex] or -math.huge) >= readOffset - WINDOW_SEARCH
+				and chainCount < MAX_CHAIN_SEARCH
+				and bestLength < MAX_MATCH_LENGTH
+			do
+				local searchLength = 3
+				local searchOffset = offsets[nodeIndex]
+
+				local exit = false
+				local limit = math.min(nextBlockReadOffset, readOffset + WINDOW_LOOKAHEAD)
+				if
+					readOffset + bestLength < limit
+					and buffer.readu8(input, searchOffset + bestLength)
+						~= buffer.readu8(input, readOffset + bestLength)
+				then
+					exit = true -- pre-check the next byte after longest (early exit)
+				end
+
+				while
+					not exit
+					and searchLength < WINDOW_LOOKAHEAD
+					and readOffset + searchLength < nextBlockReadOffset
+					and buffer.readu8(input, searchOffset + searchLength)
+						== buffer.readu8(input, readOffset + searchLength)
+				do
+					searchLength += 1
+				end
+				if searchLength > bestLength then
+					bestLength = searchLength
+					bestOffset = searchOffset
+					if bestLength >= WINDOW_LOOKAHEAD then
+						break
+					end
+				end
+				nodeIndex = nexts[nodeIndex]
+				chainCount += 1
+			end
+
+			if bestLength == 0 then
+				local b = buffer.readu8(input, readOffset)
+				huffmanSizeBits += getLitOrLenSize(b)
+				table.insert(tokens, vector.create(0, b))
+				readOffset += 1
+			else
+				huffmanSizeBits += getBackRefSize(readOffset - bestOffset, bestLength)
+				table.insert(tokens, vector.create(1, readOffset - bestOffset, bestLength))
+				for newOffset = readOffset + 1, math.min(readOffset + bestLength - 1, nextBlockReadOffset - 4) do
+					local newHash = bit32.band(buffer.readu32(input, newOffset), 0xFFFFFF)
+					heads[newHash] = insertNode(newOffset, heads[newHash] or 0)
+				end
+				readOffset += bestLength
+			end
+		end
+
+		while readOffset < nextBlockReadOffset do
+			local b = buffer.readu8(input, readOffset)
+			huffmanSizeBits += getLitOrLenSize(b)
+			table.insert(tokens, vector.create(0, b))
+			readOffset += 1
+		end
+
+		huffmanSizeBits += getLitOrLenSize(0x100)
+		table.insert(tokens, vector.create(0, 0x100))
+
+		if nextBlockReadOffset == inputSize then
+			writeBits(0b1, 1)
+		else
+			writeBits(0b0, 1)
+		end
+
+		local blockLength = nextBlockReadOffset - startReadOffset
+		local fixedHuffmanSize = math.ceil(huffmanSizeBits / 8) + 1 -- bfinal/btype overhead
+		if fixedHuffmanSize < getStoreSize(blockLength) then
+			writeBits(0b01, 2)
+			for _, token in tokens do
+				if token.x == 0 then
+					writeLitOrLen(token.y)
+				else
+					writeBackRef(token.y, token.z)
+				end
+			end
+		else
+			writeBits(0b00, 2)
+			if writeOffsetBits > 0 then
+				writeOffset += 1
+				writeOffsetBits = 0
+			end
+			buffer.writeu16(output, writeOffset, blockLength)
+			buffer.writeu16(output, writeOffset + 2, bit32.bxor(0xFFFF, blockLength))
+			buffer.copy(output, writeOffset + 4, input, startReadOffset, blockLength)
+			writeOffset += 4 + blockLength
+		end
+
+		if nodeCount > MAX_CHAIN_NODES then
+			clearTables()
+		end
+	end
+
+	if writeOffsetBits > 0 then
+		writeOffset += 1
+	end
+
+	local checksum = adler32(input, 0, buffer.len(input))
+	buffer.writeu32(output, writeOffset, bit32.byteswap(checksum))
+
+	return output, writeOffset + 4
+end
+
+return {
+	inflate = inflate,
+	deflate = deflate,
+}
+]]></ProtectedString>
+						<string name="ScriptGuid">{23CE43E6-3F09-4C32-ADF4-E7CE80BC9149}</string>
+						<BinaryString name="AttributesSerialize"/>
+						<SecurityCapabilities name="Capabilities">0</SecurityCapabilities>
+						<bool name="DefinesCapabilities">false</bool>
+						<string name="Name">zlib</string>
+						<int64 name="SourceAssetId">-1</int64>
+						<SharedString name="Tags">yuZpQdnvvUBOTYh1jqZ2cA==</SharedString>
+					</Properties>
+				</Item>
+			</Item>
+		</Item>
+	</Item>
+	<SharedStrings>
+		<SharedString md5="yuZpQdnvvUBOTYh1jqZ2cA=="/>
+	</SharedStrings>
+</roblox>
