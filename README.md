@@ -9,7 +9,7 @@ This is an agent-focused build of BlenderBridge. On top of the original live pre
 - **Helper functions in the Blender add-on** that agents can reach from Blender's Python.
 - An optional **agent skill** describing the full Blender → Studio workflow for Claude (or any agent using the Blender MCP and the Roblox Studio MCP).
 
-> Based on the original BlenderBridge project by **[RonnieJackson507](https://github.com/RonnieJackson507/Blender-Roblox-Studio-Automation-Pipeline)**. Released under the MIT license; keep the original copyright notice.
+> Based on the original BlenderBridge project by **[RonnieJackson507](https://github.com/RonnieJackson507/Blender-Roblox-Studio-Automation-Pipeline)**. Released under the MIT license;
 
 ---
 
@@ -179,4 +179,4 @@ bb.set_asset_id("Crate", "123456")             # make the next upload version th
 
 ## License
 
-MIT. See `LICENSE`. Based on the original BlenderBridge project; keep its copyright notice alongside yours.
+MIT. See `LICENSE`. Based on the original BlenderBridge project;
