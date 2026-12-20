@@ -11,7 +11,7 @@ BlenderBridge streams the open Blender scene into Studio as a live preview (Edit
 - **Blender MCP** `execute_blender_code` → build or edit the scene with `bpy`, plus the add-on helpers.
 - **Roblox Studio MCP** `execute_luau` (Edit DataModel) → drive the plugin through `CoreGui.BlenderBridgeAgent`.
 
-Install locations: the plugin file is `%LOCALAPPDATA%\Roblox\Plugins\BlenderBridge.rbxmx` (Studio only loads local plugins at startup, so a restart is needed after replacing it). The add-on zip installs through Blender › Preferences › Get Extensions › Install from Disk.
+Install locations: the plugin file is `BlenderBridge.rbxmx` in Studio's local Plugins folder: `%LOCALAPPDATA%\Roblox\Plugins` on Windows, `~/Documents/Roblox/Plugins` on macOS (Studio's Plugins tab › Plugins Folder opens it on either). Studio only loads local plugins at startup, so a restart is needed after replacing it. The add-on zip installs through Blender › Preferences › Get Extensions › Install from Disk.
 
 ## 1. Preflight (once per session)
 
