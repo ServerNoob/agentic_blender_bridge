@@ -640,10 +640,11 @@ Command("status","Connection, Blender info, preview/sync state, upload state, se
 			state = Connection.State,
 			detail = Connection.Detail,
 			latencyMs = if Connection.Latency then math.round(Connection.Latency) else nil,
-			target = if t then { port = t.port,instance = t.instance,file = t.file,path = t.path } else nil,
+			target = if t then { port = t.port,instance = t.instance,session = t.session,file = t.file,path = t.path } else nil,
 		},
 		blender = if Bridge.Blender.version then {
 			version = Bridge.Blender.version,
+			session = Bridge.Blender.session,
 			file = Bridge.Blender.file,
 			path = Bridge.Blender.path,
 			instance = Bridge.Blender.instance,
@@ -668,12 +669,12 @@ Command("status","Connection, Blender info, preview/sync state, upload state, se
 	}
 end)
 
-Command("instances","Scan for Blender windows running the add-on. Returns [{ port, instance, file, path, version, objects, clients }].",function()
+Command("instances","Scan for Blender windows running the add-on. Returns [{ port, instance, session, file, path, version, objects, clients }]. session is the name an agent's MCP server gave that Blender (empty for a normal window).",function()
 	Instances.Scan()
 	return { instances = Instances.List,error = Instances.LastError }
 end)
 
-Command("connect","Connect to a Blender window and (by default) wait until its scene has synced. args: { instance?, port?, file?, path?, wait = true, timeout = 45 }. With no selector it reuses the last window, or the only one open.",function(args)
+Command("connect","Connect to a Blender window and (by default) wait until its scene has synced. args: { session?, instance?, port?, file?, path?, wait = true, timeout = 45 }. With no selector it reuses the last window, or the only one open.",function(args)
 	Instances.Scan()
 	local list = Instances.List
 	if #list == 0 then
@@ -682,6 +683,7 @@ Command("connect","Connect to a Blender window and (by default) wait until its s
 	local pick
 	for _,info in list do
 		if (args.instance and info.instance == tostring(args.instance))
+			or (args.session and info.session == tostring(args.session))
 			or (args.port and info.port == tonumber(args.port))
 			or (args.path and info.path == tostring(args.path))
 			or (args.file and string.lower(info.file) == string.lower(tostring(args.file))) then
@@ -689,7 +691,7 @@ Command("connect","Connect to a Blender window and (by default) wait until its s
 			break
 		end
 	end
-	if not pick and (args.instance or args.port or args.path or args.file) then
+	if not pick and (args.instance or args.session or args.port or args.path or args.file) then
 		error("No Blender window matches. Open windows: " .. HttpService:JSONEncode(list),0)
 	end
 	if not pick then
@@ -703,7 +705,7 @@ Command("connect","Connect to a Blender window and (by default) wait until its s
 			pick = list[1]
 		end
 		if not pick then
-			error("Several Blender windows are open; pass instance, port, file or path. Open windows: " .. HttpService:JSONEncode(list),0)
+			error("Several Blender windows are open; pass session, port, file, path or instance. Open windows: " .. HttpService:JSONEncode(list),0)
 		end
 	end
 	if Bridge.Uploading and not Instances.IsCurrent(pick) then
@@ -1643,7 +1645,7 @@ local function OnRaw(text)
 	elseif t == "hello" then
 		Bridge.Blender = h
 		Instances.Connected(h)
-		Bridge.Log(`Connected to Blender {h.version} ({h.file})`)
+		Bridge.Log(`Connected to Blender {h.version} ({if h.session and h.session ~= "" then `session {h.session}, ` else ""}{h.file})`)
 		SendHello()
 		FlushMeta()
 	elseif t == "config" then
@@ -2604,7 +2606,7 @@ return ImageDecode
 				<Content name="LinkedSource"><null/></Content>
 				<ProtectedString name="Source"><![CDATA[return {
 	NAME = "Blender Bridge",
-	VERSION = "2.2-agent",
+	VERSION = "2.3-agent",
 	ICON = "rbxassetid://106310079359588",
 }
 ]]></ProtectedString>
@@ -2670,6 +2672,7 @@ local function Probe(port)
 	return {
 		port = tonumber(data.port) or port,
 		instance = tostring(data.instance or ""),
+		session = tostring(data.session or ""),
 		file = tostring(data.file or "untitled.blend"),
 		path = tostring(data.path or ""),
 		version = tostring(data.version or "?"),
@@ -2737,7 +2740,7 @@ local function Match(instance,path)
 end
 
 local function TargetOf(info)
-	return { port = info.port,instance = info.instance,path = info.path,file = info.file }
+	return { port = info.port,instance = info.instance,path = info.path,session = info.session,file = info.file }
 end
 
 function Instances.IsCurrent(info)
@@ -2760,7 +2763,7 @@ end
 function Instances.Connected(hello)
 	local t = Connection.Target
 	local port = tonumber(hello.port) or (if t then t.port else Settings.Get("port"))
-	Connection.Target = { port = port,instance = hello.instance,path = hello.path,file = hello.file }
+	Connection.Target = { port = port,instance = hello.instance,path = hello.path,session = hello.session,file = hello.file }
 	if hello.instance then
 		Settings.Set("lastInstance",hello.instance)
 	end
@@ -4542,7 +4545,7 @@ function UI.Build(plugin)
 				Instances.Scan()
 				local pick = Instances.List[1]
 				if #Instances.List > 1 then
-					Bridge.Log("Several Blender windows are open; connecting to the first. Agents should call connect with a file/port.")
+					Bridge.Log("Several Blender windows are open; connecting to the first. Agents should call connect with a session, file or port.")
 				end
 				if pick then
 					Instances.ConnectTo(pick)
@@ -4574,7 +4577,8 @@ function UI.Refresh()
 	local b = Bridge.Blender
 	if st == "Connected" and b.version then
 		local lat = if Connection.Latency then string.format(" · %d ms",Connection.Latency) else ""
-		Detail.Text = `Blender {b.version} · {b.file or ""}{lat}`
+		local session = if b.session and b.session ~= "" then `{b.session} · ` else ""
+		Detail.Text = `Blender {b.version} · {session}{b.file or ""}{lat}`
 	else
 		Detail.Text = Connection.Detail
 	end

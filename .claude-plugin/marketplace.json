@@ -1,6 +1,6 @@
 {
   "name": "blender-roblox-bridge",
-  "description": "BlenderBridge: an agent skill, Roblox Studio plugin and Blender add-on for making Roblox 3D models.",
+  "description": "BlenderBridge: a Blender MCP server, agent skill, Roblox Studio plugin and Blender add-on for making Roblox 3D models.",
   "owner": {
     "name": "Server Noob"
   },
@@ -8,7 +8,7 @@
     {
       "name": "blender-roblox-bridge",
       "source": "./",
-      "description": "Build 3D models in Blender for Roblox: live preview in Roblox Studio, readiness checks, and asset uploads, driven by an AI agent."
+      "description": "Build 3D models in Blender for Roblox with a fast Blender MCP server, live preview in Roblox Studio, readiness checks and asset uploads, driven by an AI agent."
     }
   ]
 }

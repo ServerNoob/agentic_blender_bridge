@@ -4,9 +4,10 @@ Live-preview your Blender scene inside Roblox Studio, then publish it as Roblox 
 
 This is an agent-focused build of BlenderBridge. On top of the original live preview and upload, it adds:
 
+- A **Blender MCP server** that gives an agent its own Blenders in the background, with checks for floating parts and a search that matches a model to a reference picture. See [mcp](mcp/README.md).
 - A **scriptable API in the Studio plugin** (`CoreGui.BlenderBridgeAgent`) that other plugins and AI agents can call. Agents can connect to Blender, wait for a sync to finish, inspect objects, upload and poll upload jobs.
 - **Helper functions in the Blender add-on** that agents can reach from Blender's Python.
-- An optional **agent skill** describing the full Blender → Studio workflow for Claude (or any agent using the Blender MCP and the Roblox Studio MCP).
+- An optional **agent skill** describing the full Blender → Studio workflow for Claude (or any agent with a Blender MCP and the Roblox Studio MCP).
 
 ---
 
@@ -23,7 +24,7 @@ To get new versions automatically, open `/plugin` > Marketplaces > blender-roblo
 
 **Claude app or claude.ai:** Customize > Plugins > Add > Add marketplace, enter `ServerNoob/agentic_blender_bridge`, and add the blender-roblox-bridge plugin.
 
-This installs the agent skill and downloads the Studio plugin and Blender add-on with it, but doesn't put those two into Studio and Blender. Ask Claude to "install BlenderBridge", or follow [Setup](#setup). Either way, turn on the Studio beta in step 1 yourself if you want to upload.
+This installs the Blender MCP server (Mac and Windows) and the agent skill. It downloads the Studio plugin and Blender add-on too, but doesn't put those two into Studio and Blender. Ask Claude to "install BlenderBridge", or follow [Setup](#setup). Either way, turn on the Studio beta in step 1 yourself if you want to upload.
 
 ---
 
@@ -31,8 +32,9 @@ This installs the agent skill and downloads the Studio plugin and Blender add-on
 
 | File | What it is |
 |---|---|
-| `BlenderBridge.rbxmx` | Roblox Studio plugin (v2.2-agent) |
-| `blender_bridge.zip` | Blender add-on / extension (v1.3.0) |
+| `BlenderBridge.rbxmx` | Roblox Studio plugin (v2.3-agent) |
+| `blender_bridge.zip` | Blender add-on / extension (v1.4.0) |
+| `programs/`, `mcp/` | The Blender MCP server: programs for Mac and Windows, and their source |
 | `skills/blender-roblox-bridge/SKILL.md` | Optional: instructions an AI agent loads to use the bridge |
 | `.claude-plugin/` | Makes this repo a Claude plugin marketplace. Raise `version` in `plugin.json` with every release, or installed copies won't update |
 | `THIRD_PARTY_NOTICES.md` | License of the PNG library bundled in the plugin |
@@ -116,7 +118,7 @@ Uploads can go to your own account or to a group you belong to.
 
 The bridge is designed to be driven end to end by an agent with two MCP servers:
 
-- the **Blender MCP** (`execute_blender_code`) to build and edit the scene
+- a **Blender MCP** to build and edit the scene: the one [included here](mcp/README.md), or [MCP for Blender](https://github.com/ahujasid/mcp-for-blender) to work in your own Blender window
 - the **Roblox Studio MCP** (`execute_luau`) to drive the plugin
 
 ### Studio API
@@ -133,7 +135,7 @@ print(api.Call:Invoke("connect", { timeout = 45 }))  -- connect and wait for the
 | Command | What it does |
 |---|---|
 | `status` | Connection, Blender file, sync state, stats, settings, recent log |
-| `instances` / `connect` / `disconnect` | List Blender windows and connect to one (`{ file = "scene.blend" }` or `{ port = 51581 }` when several are open) |
+| `instances` / `connect` / `disconnect` | List Blender windows and connect to one (`{ session = "main" }`, `{ file = "scene.blend" }` or `{ port = 51581 }` when several are open) |
 | `waitSynced { timeout }` | Wait until Blender confirms every change was sent and Studio has built it (`verify` does this too) |
 | `verify { object }` | One call after each edit: waits for the sync, lists only what failed to arrive, and frames the object for a screenshot |
 | `objects { filter }` | Objects in the preview: built/pending, triangle count, saved `assetId`, rig and animations, Studio instance path |
@@ -189,6 +191,7 @@ bb.set_asset_id("Crate", "123456")             # make the next upload version th
 - Connections from web pages are refused, so a site open in your browser can't read your scene.
 - **Local network** mode requires an access token from every other computer. Copy it from the add-on's preferences, then set it in Studio's command bar: `game.CoreGui.BlenderBridgeAgent.Call:Invoke("settings", { set = { host = "192.168.1.20", token = "..." } })`. Traffic isn't encrypted, so only use this on a network you trust.
 - Other programs running on this computer can connect without a token.
+- The Blender MCP server runs the agent's Python with the same access to your computer as Blender itself. It opens no network port of its own.
 
 ---
 
@@ -201,7 +204,7 @@ bb.set_asset_id("Crate", "123456")             # make the next upload version th
 | "No Blender windows found" | Start the server in Blender's **Bridge** panel. Check that Studio was allowed to connect to `localhost`. If you changed the add-on's **First Port**, set the plugin's `port` to match: `Call:Invoke("settings", { set = { port = 51600 } })` |
 | Objects never appear or stay pending | Check the **Bridge** panel's material notes and Blender's system console, then click **Resync Everything** |
 | An upload created a new asset instead of a new version | The object had no `assetID` (unsaved .blend or a new object). Pass `assetIds`, or set the id with `bb.set_asset_id` |
-| Several Blender windows open | The panel's **Connect** button picks the first one. To choose, call `instances`, then `connect { file = ... }` or `connect { port = ... }` |
+| Several Blenders open | The panel's **Connect** button picks the first one. To choose, call `instances`, then `connect { session = ... }`, `connect { file = ... }` or `connect { port = ... }` |
 
 ---
 

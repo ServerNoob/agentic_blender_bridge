@@ -1,0 +1,293 @@
+"""Drives the real server and real Blenders. python3 tests/e2e.py path/to/blender-roblox-mcp [group ...] [--pictures folder] [--online]"""
+
+import base64
+import glob
+import json
+import os
+import queue
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+
+ARGS = sys.argv[1:]
+ONLINE = "--online" in ARGS
+PICTURES = ARGS[ARGS.index("--pictures") + 1] if "--pictures" in ARGS else None
+SERVER = os.path.abspath(ARGS[0])
+TMP = tempfile.mkdtemp(prefix="bmcp e2e ")  # the space is on purpose
+# -- Its own home, so recovery files don't land in the real one
+ENV = {**os.environ, "HOME": TMP, "USERPROFILE": TMP}
+
+
+class Client:
+    def __init__(self):
+        self.p = subprocess.Popen([SERVER], stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=ENV)
+        self.n, self.wait, self.progress, self.lock = 0, {}, [], threading.Lock()
+        threading.Thread(target=self.read, daemon=True).start()
+        self.info = self.ask("initialize", {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "e2e", "version": "1"}})
+        self.send({"jsonrpc": "2.0", "method": "notifications/initialized"})
+
+    def read(self):
+        for line in self.p.stdout:
+            m = json.loads(line)  # anything that isn't JSON here is a bug
+            if m.get("method") == "notifications/progress":
+                self.progress.append(m["params"])
+            elif m.get("id") in self.wait:
+                self.wait.pop(m["id"]).put(m)
+
+    def send(self, m):
+        with self.lock:
+            self.p.stdin.write(json.dumps(m).encode() + b"\n")
+            self.p.stdin.flush()
+
+    def post(self, method, params):
+        with self.lock:
+            self.n += 1
+            n, q = self.n, queue.Queue()
+            self.wait[n] = q
+        self.send({"jsonrpc": "2.0", "id": n, "method": method, "params": params})
+        return n, q
+
+    def ask(self, method, params=None):
+        return self.post(method, params or {})[1].get(timeout=400)
+
+    def raw(self, tool, **a):
+        t = time.time()
+        r = self.ask("tools/call", {"name": tool, "arguments": a, "_meta": {"progressToken": "p"}})["result"]
+        text = "\n".join(c["text"] for c in r["content"] if c["type"] == "text")
+        pics = [base64.b64decode(c["data"]) for c in r["content"] if c["type"] == "image"]
+        if PICTURES and pics:
+            open(os.path.join(PICTURES, f"{GROUP}-{self.n}-{tool}.png"), "wb").write(pics[0])
+        print(f"    {tool} {a.get('action', '')} {time.time() - t:.2f}s", flush=True)
+        return text, pics, r.get("isError", False)
+
+    def ok(self, tool, *want, **a):
+        text, pics, bad = self.raw(tool, **a)
+        assert not bad, f"{tool} failed: {text}"
+        for w in want:
+            assert w in text, f"{tool}: expected {w!r} in: {text}"
+        self.pics = pics
+        return text
+
+    def bad(self, tool, *want, **a):
+        text, _, bad = self.raw(tool, **a)
+        assert bad, f"{tool} should have failed: {text}"
+        for w in want:
+            assert w in text, f"{tool}: expected {w!r} in: {text}"
+        return text
+
+    def close(self):
+        self.p.stdin.close()
+        self.p.wait(60)
+
+
+def workers():
+    if os.name == "nt":
+        out = subprocess.run(["powershell", "-NoProfile", "-Command", "(Get-CimInstance Win32_Process -Filter \"Name='blender.exe'\").CommandLine"], capture_output=True, text=True).stdout
+    else:
+        out = subprocess.run(["ps", "-axo", "args"], capture_output=True, text=True).stdout
+    return sum(os.path.basename(TMP) in x and "worker.py" in x for x in out.splitlines())
+
+
+CUP = "bl.lathe('Cup',[(P['b'],0),(P['b'],0.12),(P['s'],0.3),(P['s'],1.2),(0.3,1.35),(P['w'],1.8),(P['w'],2.6),(0.8,3)],sides=24,mat=bl.material('Gold','#c9a227',0.3,0))"
+
+
+def reference(m, code, view, name):
+    """Draws a model to use as a reference picture, then takes it back"""
+    m.ok("run", code=code)
+    m.ok("look", views=[view], size=512, shading="clay")
+    path = os.path.join(TMP, name)
+    open(path, "wb").write(m.pics[0])
+    m.ok("session", action="undo")
+    return path
+
+
+def basics(m):
+    assert m.info["result"]["serverInfo"]["name"] == "blender-roblox"
+    assert len(m.ask("tools/list")["result"]["tools"]) == 10
+    assert m.ask("nope")["error"]["code"] == -32601
+    m.ok("run", "+ Post: size (1, 1, 4)", code="bl.box('Post',(1,1,4),mat=bl.material('Wood','#7a4a25'))", look={"size": 256})
+    assert m.pics and m.pics[0][:4] == b"\x89PNG"
+    m.ok("run", "Floating", code="bl.box('Sign',(2,0.2,1),(0,0,4.5),mat='Wood')")
+    m.ok("run", "~ Sign", code="bl.attach(bpy.data.objects['Sign'], bpy.data.objects['Post'], 'top')")
+    m.ok("check", "no problems found")
+    m.bad("run", "ZeroDivisionError", "line 2: 1/0", "rolled back", code="bl.box('Half',(1,1,1))\n1/0")
+    assert "Half" not in m.ok("inspect", "Post", "Sign")
+    m.bad("run", "IOR Level", code="bpy.data.materials['Wood'].node_tree.nodes['Principled BSDF'].inputs['Specular'].default_value=0")
+    m.bad("run", "Stopped after 1 s", code="while True: pass", timeout=1)
+    m.bad("run", "P holds the numbers", code="print(P['a'])")
+    m.ok("run", "2.5", code="print(P['a'])", params={"a": 2.5})
+    m.ok("run", "héllo ✓", code="print('héllo ✓')")
+    m.ok("inspect", "world box", target="Sign")
+    m.ok("api", "offset", query="mesh.bevel")
+    m.ok("api", "bl.texture", query="bl")
+    m.ok("look", target='["Post"]', views='["front","left"]', size=200)  # lists sent as text still work
+    m.bad("look", "It takes", veiws=[])
+    m.bad("look", "Close: Post", target="Pots")
+    m.ok("session", "Back to before", action="undo")
+    m.ok("session", "main: running", action="list")
+    script = os.path.join(TMP, "part.py")
+    open(script, "w", encoding="utf-8-sig", newline="\r\n").write("bl.sphere('Ball',1,(5,0,1))  # ünï")
+    m.ok("run", "+ Ball", file=script)
+
+
+def cancel(m):
+    m.ok("run", code="bl.box('Keep',(1,1,1))")
+    n, _ = m.post("tools/call", {"name": "run", "arguments": {"code": "bl.box('Gone',(1,1,1))\nwhile True: pass", "timeout": 60}})
+    time.sleep(1)
+    m.send({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": n}})
+    t = time.time()
+    assert "Gone" not in m.ok("inspect", "Keep")
+    assert time.time() - t < 5 and n in m.wait, "a cancelled call must stop and get no answer"
+
+
+def crash(m):
+    m.ok("run", code="bl.box('First',(1,1,1))")
+    m.ok("run", code="bl.box('Second',(1,1,1),(3,0,0))")
+    m.bad("run", "Blender crashed and was restarted", code="import os; os._exit(3)" if os.name == "nt" else "import os, signal; os.kill(os.getpid(), signal.SIGSEGV)")
+    m.ok("inspect", "First", "Second")
+    m.ok("session", "First", "Second", action="restart")
+    m.ok("run", code="bl.box('Third',(1,1,1),(6,0,0))")
+    m.ok("session", "First", "Second", "Third", action="restart")
+
+
+def sessions(m):
+    for s in ("wheels", "roof"):
+        m.ok("session", "empty", action="new", session=s)
+    m.bad("session", "already exists", action="new", session="roof")
+    t, errors = time.time(), []
+
+    def build(s, code):
+        try:
+            m.ok("run", session=s, code="import time; time.sleep(2)\n" + code)
+        except AssertionError as e:
+            errors.append(e)
+    both = [threading.Thread(target=build, args=a) for a in (("wheels", "bl.cylinder('Wheel',0.5,0.3)"), ("roof", "bl.box('Roof',(3,2,0.5),(0,0,3))"))]
+    [b.start() for b in both]
+    [b.join() for b in both]
+    assert not errors and time.time() - t < 3.8, "sessions must work at the same time"
+    m.ok("session", "Added 1", action="merge", source="wheels")
+    m.ok("session", "Added 1", action="merge", source="roof")
+    m.ok("inspect", "Wheel", "Roof")
+    m.ok("session", action="undo")
+    assert "Roof" not in m.ok("inspect", "Wheel")
+    kept = m.ok("session", "Unsaved work was kept in", action="close", session="wheels").split("kept in ")[1]
+    assert os.path.isfile(kept)
+    m.bad("inspect", "No session named", session="wheels")
+
+
+def files(m):
+    d = os.path.join(TMP, "ünï folder")
+    m.bad("session", "pass path", action="save")
+    m.ok("run", code="c=bl.box('Crate',(2,2,2),mat=bl.material('Paint','#aa3333')); bl.bevel(c)")
+    m.ok("session", action="save", path=os.path.join(d, "a.blend"))
+    m.ok("session", action="save", path=os.path.join(d, "b.blend"))
+    m.ok("session", action="save", path=os.path.join(d, "b"))
+    m.bad("session", "already exists", action="save", path=os.path.join(d, "a.blend"))
+    m.bad("run", code="1/0")
+    m.ok("session", "b.blend", action="save")  # still knows its file after a rollback
+    for ext in ("glb", "fbx", "obj", "stl"):
+        f = os.path.join(d, "crate." + ext)
+        m.ok("session", "Exported 1 objects", action="export", path=f)
+        m.bad("session", "already exists", action="export", path=f)
+        text = m.ok("session", "+ ", action="import", path=f)
+        assert "size (2, 2, 2)" in text, f"{ext} changed the size: {text}"
+        m.ok("session", action="undo")
+    m.bad("session", "Can't import", action="import", path=__file__)
+    m.ok("session", "Opened", action="open", path=os.path.join(d, "a.blend"))
+    m.bad("session", "No such file", action="open", path=os.path.join(d, "nope.blend"))
+
+
+def matching(m):
+    want = CUP.replace("P['b']", "0.9").replace("P['s']", "0.16").replace("P['w']", "0.95")
+    ref = reference(m, want, "front", "ref.png")
+    m.ok("run", code=CUP, params={"b": 0.6, "s": 0.35, "w": 0.7})
+    m.ok("compare", "Outline match", "wider", reference=ref)
+    m.ok("compare", "Outline match", reference=ref, search=True)
+    again = "bpy.data.objects.remove(bpy.data.objects['Cup'])\n" + CUP
+    text = m.ok("variants", "[2] Outline match 9", "[3] FAILED", scripts=[again.replace("P['b']", b).replace("P['s']", s).replace("P['w']", w) for b, s, w in (("0.6", "0.3", "0.7"), ("0.9", "0.16", "0.95"))] + ["bl.nope()"], reference=ref)
+    assert m.pics, text
+    m.ok("variants", "[2]", scripts=[again.replace("P['b']", b).replace("P['s']", "0.2").replace("P['w']", "0.8") for b in ("0.6", "0.9")])
+    m.bad("session", "one of [1, 2]", action="adopt", number=7)
+    m.ok("session", "adopt variant 2", action="adopt", number=2)
+    m.ok("session", action="undo")
+    m.progress.clear()
+    text = m.ok("tune", "Applied", script=again, params={"b": [0.3, 1.5], "s": [0.05, 0.6], "w": [0.4, 1.5]}, reference=ref, seconds=15)
+    print("      " + text.split("\nApplied")[0].replace("\n", "\n      "))
+    got = {x.split(" = ")[0].strip(): float(x.split(" = ")[1].split()[0]) for x in text.splitlines() if " = " in x and x.startswith("  ")}
+    for k, v in {"b": 0.9, "s": 0.16, "w": 0.95}.items():
+        assert abs(got[k] - v) < 0.05, f"{k}: found {got[k]}, should be near {v}"
+    assert m.progress and all(a["progress"] <= b["progress"] for a, b in zip(m.progress, m.progress[1:]))
+    m.bad("tune", "failed for every value", "ZeroDivisionError", script="1/0", params={"a": [0, 1]}, reference=ref, seconds=3)
+    m.bad("tune", "must set score", script="pass", params={"a": [0, 1]}, seconds=3)
+    m.ok("tune", "Applied", script="bl.box('B',(P['a'],1,1),(5,0,0)); score=-(P['a']-2)**2", params={"a": [0.5, 5]}, seconds=4)
+
+
+def two_views(m):
+    make = "bl.box('Body',(P['w'],P['d'],P['h']),mat=bl.material('A','#888888')); bl.box('Mast',(0.2,P['m'],1),(0,0,P['h']-0.02),mat='A')"
+    code = make.replace("P['w']", "3").replace("P['d']", "1.2").replace("P['h']", "1.6").replace("P['m']", "0.6")
+    front, right = (reference(m, code, v, v + ".png") for v in ("front", "right"))
+    text = m.ok("tune", "on average", script=make, params={"w": [1, 5], "d": [0.5, 4], "h": [0.8, 3], "m": [0.1, 1]}, reference={"front": front, "right": right}, seconds=15)
+    print("      " + text.split("\nApplied")[0].replace("\n", "\n      "))
+    got = {x.split(" = ")[0].strip(): float(x.split(" = ")[1].split()[0]) for x in text.splitlines() if " = " in x and x.startswith("  ")}
+    for k, v in {"w": 3, "d": 1.2, "h": 1.6}.items():
+        assert abs(got[k] / v - 1) < 0.08, f"{k}: found {got[k]}, should be near {v}"
+    m.bad("compare", "Unknown view", reference={"frnt": front})
+    m.ok("compare", "Outline match", reference=front, flat=True)
+
+
+def finishing(m):
+    m.ok("run", code="""
+body=bl.box('Body',(3,2,1.5),mat=bl.material('Wood','#7a4a25'))
+hole=bl.cylinder('Hole',0.3,3,(0,0,-0.5)); bl.cut(body,hole); bl.bevel(body,0.05)
+hoop=bl.tube('Hoop',[(-1.5,0,1),(-2,0,0.8),(-1.5,0,0.5)],0.08,mat=bl.material('Iron','#3b3f46',0.4,0.8))
+c=bl.join('Chest',body,hoop); bl.smooth(c); bl.pivot(c); bl.bake(c,128,('color','roughness','metal'))
+im=next(n.image for n in c.data.materials[0].node_tree.nodes if n.type=='TEX_IMAGE' and 'color' in n.image.name)
+px=np.array(im.pixels).reshape(-1,4)[:,:3]
+assert (px[:,0]-px[:,2]>0.15).mean()>0.2 and ((px.max(1)-px.min(1)<0.1)&(px.max(1)>0.1)).mean()>0.02, 'both materials must be in the bake'
+""", look={"size": 384})
+    m.ok("check", "no problems found")
+    m.bad("run", "doesn't touch", code="bl.cut(bpy.data.objects['Chest'], bl.box('Far',(1,1,1),(50,0,0)))")
+    for s in ("render", "clay", "parts", "wire", "normals"):
+        if s == "render":
+            m.ok("run", code="bpy.context.scene.collection.objects.link(bpy.data.objects.new('Sun', bpy.data.lights.new('Sun','SUN')))")
+        m.ok("look", shading=s, size=128, views=["three_quarter"])
+    if ONLINE:
+        m.ok("textures", "[1]", query="oak planks")
+        m.ok("run", code="b=bl.box('Planks',(2,2,2),(6,0,0)); bl.paint(b,bl.texture('wood_planks',tile=2)); bl.bake(b,256,('color','roughness'))", look={"target": "Planks", "views": ["three_quarter"]})
+        m.bad("run", "search with the textures tool", code="bl.texture('no_such_thing_here')")
+
+
+GROUPS = {f.__name__: f for f in (basics, cancel, crash, sessions, files, matching, two_views, finishing)}
+failed = []
+for GROUP, test in GROUPS.items():
+    if any(a in GROUPS for a in ARGS) and GROUP not in ARGS:
+        continue
+    print(GROUP, flush=True)
+    m = Client()
+    try:
+        test(m)
+        m.close()
+        assert workers() == 0, "Blenders were left running"
+        print("  passed", flush=True)
+    except Exception as e:
+        failed.append(GROUP)
+        print(f"  FAILED: {type(e).__name__}: {e}", flush=True)
+        m.p.kill()
+        time.sleep(3)
+# -- Killed, not closed: the Blenders must notice by themselves and keep unsaved work
+print("killed")
+before = len(glob.glob(os.path.join(TMP, ".blender_bridge", "recovered", "*")))
+m = Client()
+m.ok("run", code="bl.box('Unsaved',(1,1,1))")
+m.p.kill()
+end = time.time() + 20
+while workers() and time.time() < end:
+    time.sleep(0.3)
+if workers() or len(glob.glob(os.path.join(TMP, ".blender_bridge", "recovered", "*"))) != before + 1:
+    failed.append("killed")
+shutil.rmtree(TMP, ignore_errors=True)
+print("FAILED: " + ", ".join(failed) if failed else "ALL PASSED")
+sys.exit(bool(failed))

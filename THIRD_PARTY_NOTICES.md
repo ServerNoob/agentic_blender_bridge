@@ -1,10 +1,10 @@
 # Third-party notices
 
-BlenderBridge is MIT licensed (see `LICENSE`). `BlenderBridge.rbxmx` also contains the following library.
+BlenderBridge is MIT licensed (see `LICENSE`). It also contains the following libraries.
 
 ## png-luau
 
-Used to decode PNG textures (`vendor/png` in the plugin). Source: https://github.com/sircfenner/png-luau
+Used to decode PNG textures (`vendor/png` in `BlenderBridge.rbxmx`). Source: https://github.com/sircfenner/png-luau
 
 ```
 The MIT License (MIT)
@@ -29,4 +29,41 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 
+```
+
+## Rust libraries
+
+Built into the files in `programs`. Used under the MIT license, whose text is above, with these copyright lines:
+
+| Library | Copyright |
+|---|---|
+| [serde_json](https://github.com/serde-rs/json), [serde_core](https://github.com/serde-rs/serde), [itoa](https://github.com/dtolnay/itoa), [zmij](https://github.com/dtolnay/zmij) | David Tolnay and contributors |
+| [memchr](https://github.com/BurntSushi/memchr) | Copyright (c) 2015 Andrew Gallant |
+| [indexmap](https://github.com/indexmap-rs/indexmap) | Copyright (c) 2016--2017 |
+| [equivalent](https://github.com/indexmap-rs/equivalent) | Copyright (c) 2016--2023 |
+| [hashbrown](https://github.com/rust-lang/hashbrown) | Copyright (c) 2016 Amanieu d'Antras |
+| [Rust standard library](https://github.com/rust-lang/rust) | The Rust Project contributors |
+
+[foldhash](https://github.com/orlp/foldhash), which hashbrown uses:
+
+```
+Copyright (c) 2024 Orson Peters
+
+This software is provided 'as-is', without any express or implied warranty. In
+no event will the authors be held liable for any damages arising from the use of
+this software.
+
+Permission is granted to anyone to use this software for any purpose, including
+commercial applications, and to alter it and redistribute it freely, subject to
+the following restrictions:
+
+1. The origin of this software must not be misrepresented; you must not claim
+    that you wrote the original software. If you use this software in a product,
+    an acknowledgment in the product documentation would be appreciated but is
+    not required.
+
+2. Altered source versions must be plainly marked as such, and must not be
+    misrepresented as being the original software.
+
+3. This notice may not be removed or altered from any source distribution.
 ```

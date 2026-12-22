@@ -1,18 +1,32 @@
 ---
 name: blender-roblox-bridge
-description: "Builds and edits 3D models in Blender for Roblox, previews them live in Roblox Studio, checks they are Roblox-ready, and uploads or re-versions them as Roblox assets through BlenderBridge. Use when making, fixing, texturing, rigging, previewing or uploading any mesh, prop, map piece or rigged model for Roblox with the Blender and Roblox Studio MCPs."
+description: "Builds and edits 3D models in Blender for Roblox, previews them live in Roblox Studio, checks they are Roblox-ready, and uploads or re-versions them as Roblox assets through BlenderBridge. Use when making, fixing, texturing, rigging, previewing or uploading any mesh, prop, map piece or rigged model for Roblox with the Blender and Roblox Studio MCPs, or from a reference picture."
 ---
 
 # Blender to Roblox with BlenderBridge
 
-BlenderBridge mirrors the open Blender scene into Studio (`Workspace.BlenderBridge`) and publishes it as Model assets. Two tools drive it:
+BlenderBridge mirrors a Blender scene into Studio (`Workspace.BlenderBridge`) and publishes it as Model assets. These drive it:
 
-- **Blender MCP**, Python tool (`execute_blender_code`): `bpy` plus the add-on's helpers, `bb`.
+- **blender-roblox**, this plugin's own Blender MCP (`run`, `look`, `check`, `compare`, `tune`, `variants`, `session`...). Prefer it: it starts its own Blender in the background, and no Blender window has to be open.
+- **MCP for Blender** (`execute_blender_code`), only when the user wants to work in the Blender window they have open, or if blender-roblox isn't there.
 - **Roblox Studio MCP**, `execute_luau` with `datamodel_type = "Edit"`: the plugin's API, `call`.
 
-Needs add-on 1.3+ and plugin 2.2+. If either is missing or older (no `bb`, `bb.check` or `verify`), offer to install both. When this skill came from the plugin marketplace, the files are two folders above this one: copy `BlenderBridge.rbxmx` into Studio's Plugins folder (macOS `~/Documents/Roblox/Plugins`, Windows `%LOCALAPPDATA%\Roblox\Plugins`) and restart Studio; with Blender closed, run `blender --command extension install-file -r user_default -e blender_bridge.zip`. Otherwise get them from https://github.com/ServerNoob/agentic_blender_bridge.
+In both, scripts have `bpy` and the add-on's helpers, `bb`. Needs add-on 1.4+ and plugin 2.3+. If either is missing or older (no `bb`, or `instances` shows no `session`), offer to install both. When this skill came from the plugin marketplace, the files are two folders above this one: copy `BlenderBridge.rbxmx` into Studio's Plugins folder (macOS `~/Documents/Roblox/Plugins`, Windows `%LOCALAPPDATA%\Roblox\Plugins`) and restart Studio; with Blender closed, run `blender --command extension install-file -r user_default -e blender_bridge.zip`. Otherwise get them from https://github.com/ServerNoob/agentic_blender_bridge.
 
-## Connect (once per session)
+## Build with blender-roblox
+
+1. **Plan** the parts, their sizes in studs and what each one touches.
+2. **Block out** all of it in one `run` with the `bl` helpers, and pass `look`. Read what `run` reports: it measures gaps and flicker that pictures hide.
+3. **Match the reference.** Save the user's picture to a file; it needs a plain or transparent background. `compare` scores the outline. To get proportions right, write the script with numbers from `P` (`P['width']`) and let `tune` search their ranges. Give it a front and a side picture when you have both: one picture can't show depth. `tune` only sees outlines, so place inner details yourself.
+4. **Unsure of the design?** `variants` shows several scripts side by side; `session adopt` takes one.
+5. **Finish:** `bl.join`, `bl.smooth`, `bl.pivot`, `bl.bake` to one material, then `check` until it's clean.
+6. **Save** with `session save`. Then preview in Studio, below.
+
+Big model? Give each subagent its own `session` to build a part at the same time, then `session merge` them. `session show` opens a copy in a normal window for the user.
+
+## Connect to Studio (once per session)
+
+With blender-roblox, session `main` is ready to connect, as is any session made with `studio=true`. Pass `session = "main"` below. With MCP for Blender, first run this in Blender:
 
 ```python
 import bpy, json
@@ -24,14 +38,14 @@ print(s["running"], s["port"], s["lastError"], s["settings"])
 
 ```lua
 local call = game:GetService("CoreGui").BlenderBridgeAgent.Call
-return call:Invoke("connect", { timeout = 45 })
+return call:Invoke("connect", { timeout = 45 })   -- session = "main" with blender-roblox
 ```
 
-If several Blender windows are open, add `file = "name.blend"` or `port = 51581`. Get the `studio_id` from `list_roblox_studios`; it changes when Studio restarts.
+If several Blenders are open, add `session = "main"`, `file = "name.blend"` or `port = 51581`. Get the `studio_id` from `list_roblox_studios`; it changes when Studio restarts.
 
 `call:Invoke(command, args)` always returns a JSON string: `{"ok":true,...}` or `{"ok":false,"error":"..."}`. For anything not covered here, ask for one command's docs with `call:Invoke("help", { command = "upload" })`. `bb.help()` lists the Blender helpers.
 
-## Work loop
+## Work loop with Studio
 
 Do as much as possible per call: build a whole asset in one script, and end that script with the check.
 
@@ -39,7 +53,7 @@ Do as much as possible per call: build a whole asset in one script, and end that
    ```python
    print(json.dumps(bpy.app.driver_namespace["blender_bridge"].check()))
    ```
-   It lists only objects with problems (triangles, extra materials, UVs, holes, pivots, materials that can't be baked) and `unlinkedCopies`. Fix them, or note why one is deliberate (an open edge nobody sees is fine). `check("Crate")` reports one object even if it's clean.
+   It lists only objects with problems (triangles, extra materials, UVs, holes, pivots, materials that can't be baked) and `unlinkedCopies`. With blender-roblox, its own `check` covers most of this; `bb.check` adds materials that can't be synced. Fix them, or note why one is deliberate (an open edge nobody sees is fine). `check("Crate")` reports one object even if it's clean.
 2. **Sync, verify and frame** in one Studio call:
    ```lua
    return game:GetService("CoreGui").BlenderBridgeAgent.Call:Invoke("verify", { object = "Crate" })
@@ -80,7 +94,7 @@ return game:GetService("CoreGui").BlenderBridgeAgent.Call:Invoke("upload", {
 
 - If the job is still `running`, poll with `job { wait = 100 }`. Never start a second upload to retry.
 - Objects uploaded before are **updated in place** (a new version of the same asset id). `replace = false` forces a new asset. To update an asset this .blend doesn't know: `assetIds = { Crate = "123456" }`.
-- **Save the .blend afterwards** (`bpy.ops.wm.save_mainfile()`), or the ids are lost and the next upload makes duplicates. If it has never been saved, ask the user where.
+- **Save the .blend afterwards** (`session save`, or `bpy.ops.wm.save_mainfile()` in the user's window), or the ids are lost and the next upload makes duplicates. If it has never been saved, ask the user where.
 - Copies land anchored in `Workspace.BlenderBridgeUploaded`. Move the ones the user wants and delete the rest.
 - Report each asset's name, id and version.
 
@@ -91,6 +105,7 @@ When finished, run `disconnect` to clear the preview. It is never saved with the
 | Symptom | Fix |
 |---|---|
 | `BlenderBridgeAgent` missing | `BlenderBridge.rbxmx` isn't in Studio's Plugins folder, or Studio wasn't restarted after adding it |
+| blender-roblox can't find Blender | Set the `BLENDER` environment variable to its path. `blender-roblox-mcp doctor` in the plugin's `programs` folder checks everything |
 | No Blender windows found | Run `bb.start()`. Otherwise the user must allow the plugin's `localhost` access in Studio |
 | `verify` names objects in `notBuilt` | Read its `log` and `bb.status()["objectErrors"]`, then run `resync` |
 | Object isn't in the preview | It's hidden, outside the sync scope, or has no faces |

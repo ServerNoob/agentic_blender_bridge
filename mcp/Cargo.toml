@@ -1,0 +1,17 @@
+[package]
+name = "blender-roblox-mcp"
+version = "1.0.0"
+edition = "2021"
+rust-version = "1.79"
+description = "MCP server that gives AI agents their own Blenders for building Roblox models"
+license = "MIT"
+repository = "https://github.com/ServerNoob/agentic_blender_bridge"
+
+[dependencies]
+serde_json = { version = "1", features = ["preserve_order"] }
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = true

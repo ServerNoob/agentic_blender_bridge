@@ -1,7 +1,7 @@
 {
   "name": "blender-roblox-bridge",
-  "version": "2.2.0",
-  "description": "Build 3D models in Blender for Roblox: live preview in Roblox Studio, readiness checks, and asset uploads, driven by an AI agent.",
+  "version": "2.3.0",
+  "description": "Build 3D models in Blender for Roblox with a fast Blender MCP server, live preview in Roblox Studio, readiness checks and asset uploads, driven by an AI agent.",
   "author": {
     "name": "Server Noob"
   },
@@ -12,11 +12,18 @@
     "3d-modeling",
     "assets",
     "blender",
+    "blender-mcp",
+    "mcp",
     "meshes",
     "rigging",
     "roblox",
     "roblox-studio",
     "studio-mcp",
     "textures"
-  ]
+  ],
+  "mcpServers": {
+    "blender-roblox": {
+      "command": "${CLAUDE_PLUGIN_ROOT}/programs/blender-roblox-mcp"
+    }
+  }
 }
