@@ -429,9 +429,9 @@ local function SyncState(quiet,since)
 		unbuilt = unbuilt,
 		idleSeconds = math.round(idle * 10) / 10,
 	}
-	s.settled = s.connected and not s.busy and s.queued == 0 and s.pending == 0 and s.outstanding == 0
-		and not s.syncing and idle >= quiet
-	return s
+	local built = s.connected and not s.busy and s.queued == 0 and s.pending == 0 and s.outstanding == 0 and not s.syncing
+	s.settled = built and idle >= quiet
+	return s,built
 end
 
 local function FindItemId(ref)
@@ -519,6 +519,44 @@ local function WaitFor(timeout,check)
 		end
 		task.wait(0.1)
 	end
+end
+
+-- Waits until Blender has sent every change made so far and Studio has built it. Blender confirms the first part, so a
+-- slow evaluation or bake can't be mistaken for "nothing changed"; add-ons that can't confirm fall back to `quiet`.
+local function WaitSettled(args,default)
+	local timeout = Clamp(args.timeout,default)
+	if not Connected() and not Connection.IsWanted() then
+		error(`Not connected to Blender ({Connection.State} {Connection.Detail}). Call connect first.`,0)
+	end
+	local since = os.clock()
+	local minQuiet = tonumber(args.quiet)
+	local blender,token = nil,nil
+	local settled,state = WaitFor(timeout,function()
+		local s,built = SyncState(minQuiet,since)
+		if not s.connected then
+			return false,s
+		end
+		if Bridge.Blender ~= blender then
+			-- First look, or a reconnect that lost the earlier request
+			blender = Bridge.Blender
+			token = Bridge.Flush()
+		end
+		if token then
+			local done,live = Bridge.Flushed(token)
+			s.blenderDone = done
+			s.settled = done and built and (minQuiet == nil or s.settled)
+			if done and not live then
+				s.note = "Live Sync is off in Blender, so only changes sent with bb.push() show up"
+			end
+		end
+		return s.settled,s
+	end)
+	if not settled then
+		state.note = if not state.connected then `Lost the connection to Blender ({Connection.State} {Connection.Detail}); still retrying`
+			elseif state.blenderDone == false then "Blender hasn't finished evaluating the scene (busy baking or rendering?); call again"
+			else "Studio is still building; call again"
+	end
+	return settled,state
 end
 
 local function JobView(job,full)
@@ -635,7 +673,7 @@ Command("instances","Scan for Blender windows running the add-on. Returns [{ por
 	return { instances = Instances.List,error = Instances.LastError }
 end)
 
-Command("connect","Connect to a Blender window and (by default) wait until its scene has synced. args: { instance?, port?, file?, path?, wait = true, timeout = 45, quiet = 1.5 }. With no selector it reuses the last window, or the only one open.",function(args)
+Command("connect","Connect to a Blender window and (by default) wait until its scene has synced. args: { instance?, port?, file?, path?, wait = true, timeout = 45 }. With no selector it reuses the last window, or the only one open.",function(args)
 	Instances.Scan()
 	local list = Instances.List
 	if #list == 0 then
@@ -681,12 +719,7 @@ Command("connect","Connect to a Blender window and (by default) wait until its s
 	if not okConn then
 		error(`Couldn't connect: {Connection.State} {Connection.Detail}`,0)
 	end
-	local since = os.clock()
-	local quiet = tonumber(args.quiet) or DEFAULT_QUIET
-	local settled,state = WaitFor(math.max(0,timeout - (os.clock() - started)),function()
-		local s = SyncState(quiet,since)
-		return s.settled,s
-	end)
+	local settled,state = WaitSettled({ timeout = math.max(0,timeout - (os.clock() - started)),quiet = args.quiet },45)
 	return { connected = pick,settled = settled,sync = state }
 end)
 
@@ -695,16 +728,8 @@ Command("disconnect","Disconnect from Blender (the preview is cleared).",functio
 	return { state = Connection.State }
 end)
 
-Command("waitSynced","Wait until everything Blender sent is built in Studio. Call after changing the Blender scene. args: { timeout = 30, quiet = 1.5 }. Returns settled=false on timeout instead of failing.",function(args)
-	if not Connected() then
-		error(`Not connected to Blender ({Connection.State} {Connection.Detail}). Call connect first.`,0)
-	end
-	local quiet = tonumber(args.quiet) or DEFAULT_QUIET
-	local since = os.clock()
-	local settled,state = WaitFor(Clamp(args.timeout,30),function()
-		local s = SyncState(quiet,since)
-		return s.settled,s
-	end)
+Command("waitSynced","Wait until everything Blender sent is built in Studio. Call after changing the Blender scene. args: { timeout = 30, quiet = extra seconds without traffic }. Returns settled=false on timeout instead of failing.",function(args)
+	local settled,state = WaitSettled(args,30)
 	return { settled = settled,sync = state }
 end)
 
@@ -713,14 +738,10 @@ Command("resync","Ask Blender to resend the whole scene, then wait for it to set
 		error("Not connected to Blender",0)
 	end
 	Bridge.Resync()
-	local since = os.clock()
 	if args.wait == false then
 		return {}
 	end
-	local settled,state = WaitFor(Clamp(args.timeout,30),function()
-		local s = SyncState(tonumber(args.quiet),since)
-		return s.settled,s
-	end)
+	local settled,state = WaitSettled(args,30)
 	return { settled = settled,sync = state }
 end)
 
@@ -729,9 +750,9 @@ Command("clear","Clear the live preview and ask Blender for a fresh copy.",funct
 	return {}
 end)
 
-Command("objects","Blender objects in the live preview. args: { filter = name substring, limit = 200 }. assetId is the Roblox model id saved on the object (from an earlier upload).",function(args)
+Command("objects","Blender objects in the live preview. args: { filter = name substring, limit = 100 }. assetId is the Roblox model id saved on the object (from an earlier upload). Fields that are false or empty are left out.",function(args)
 	local filter = args.filter and string.lower(tostring(args.filter)) or nil
-	local limit = math.clamp(tonumber(args.limit) or 200,1,2000)
+	local limit = math.clamp(tonumber(args.limit) or 100,1,2000)
 	local ids = {}
 	for id,d in Scene.Desired do
 		if not filter or string.find(string.lower(d.n or ""),filter,1,true) then
@@ -758,13 +779,12 @@ Command("objects","Blender objects in the live preview. args: { filter = name su
 			id = id,
 			name = d.n,
 			collection = d.c,
-			asset = d.a,
 			assetId = d.m,
 			built = item ~= nil,
-			pending = Scene.Pending[id] ~= nil,
-			greybox = d.gb ~= nil,
-			rigged = d.rig ~= nil,
-			animations = AnimNames(d),
+			pending = if Scene.Pending[id] then true else nil,
+			greybox = if d.gb then true else nil,
+			rigged = if d.rig then true else nil,
+			animations = if d.rig then AnimNames(d) else nil,
 			playing = if Rigs.IsPlaying(id) then AnimName(Rigs.IsPlaying(id)) else nil,
 			parts = if item then #item.parts else 0,
 			tris = tris,
@@ -899,7 +919,7 @@ Placed copies land in Workspace.BlenderBridgeUploaded with BlenderId/AssetId att
 			return job.cancelled
 		end,function(index)
 			job.progressText = `Uploading {index} of {#jobs} · {jobs[index].group.display}`
-		end)
+		end,wanted == nil)
 		if ok then
 			job.okCount,job.failCount = a,b
 		else
@@ -1057,46 +1077,43 @@ Command("focus","Point the Studio camera at the preview (or one object) so a scr
 	local center,size
 	if args.target == "uploaded" then
 		local folder = workspace:FindFirstChild(Upload.OUTPUT_NAME)
-		local minV,maxV = Vector3.one * math.huge,-Vector3.one * math.huge
-		local found = false
+		local parts = {}
 		for _,p in (if folder then folder:GetDescendants() else {}) do
 			if p:IsA("BasePart") then
-				minV = minV:Min(p.Position - p.Size / 2)
-				maxV = maxV:Max(p.Position + p.Size / 2)
-				found = true
+				table.insert(parts,p)
 			end
 		end
-		if not found then
+		center,size = Scene.Box(parts)
+		if not center then
 			error("Nothing uploaded yet",0)
 		end
-		center,size = (minV + maxV) / 2,(maxV - minV).Magnitude
 	elseif args.object then
 		local id = FindItemId(args.object)
 		local item = id and Scene.Items[id]
-		if not item then
+		if not item or #item.parts == 0 then
 			error("No such built object",0)
 		end
-		local minV,maxV = Vector3.one * math.huge,-Vector3.one * math.huge
-		for _,p in item.parts do
-			minV = minV:Min(p.Position - p.Size / 2)
-			maxV = maxV:Max(p.Position + p.Size / 2)
-		end
-		center,size = (minV + maxV) / 2,(maxV - minV).Magnitude
+		center,size = Scene.Box(item.parts)
 	else
 		center,size = Scene.Bounds()
 		if not center then
 			error("The preview is empty",0)
 		end
 	end
-	size = math.max(size,2) * (tonumber(args.distance) or 1)
+	-- Far enough for the bounding sphere to fit the narrower side of the view
 	local cam = workspace.CurrentCamera
-	local eye = center + Vector3.new(1,0.7,1).Unit * size * 0.9
-	cam.CFrame = CFrame.lookAt(eye,center)
+	local view = cam.ViewportSize
+	local half = math.rad(cam.FieldOfView) / 2
+	if view.X > 0 and view.X < view.Y then
+		half = math.atan(math.tan(half) * view.X / view.Y)
+	end
+	local away = math.max(size / 2,0.5) / math.sin(half) * 1.05 * (tonumber(args.distance) or 1)
+	cam.CFrame = CFrame.lookAt(center + Vector3.new(1,0.7,1).Unit * away,center)
 	cam.Focus = CFrame.new(center)
 	return { center = center,size = size }
 end)
 
-Command("verify","One call after each Blender edit: waits for the sync, reports only what's wrong, and aims the Studio camera ready for a screenshot. args: { object? = name to frame (default: whole preview), focus = true, distance? = multiplier (1), timeout = 30, quiet = 1.5 }. ok=true with settled=true and notBuilt empty means everything arrived.",function(args)
+Command("verify","One call after each Blender edit: waits for the sync, reports only what's wrong, and aims the Studio camera ready for a screenshot. args: { object? = name to frame (default: whole preview), focus = true, distance? = multiplier (1), timeout = 30 }. ok=true with settled=true and notBuilt empty means everything arrived.",function(args)
 	local res = Commands.waitsynced(args)
 	local notBuilt,total,tris = {},0,0
 	for id,d in Scene.Desired do
@@ -1112,6 +1129,7 @@ Command("verify","One call after each Blender edit: waits for the sync, reports 
 	end
 	table.sort(notBuilt)
 	local out = { settled = res.settled,objects = total,tris = tris,notBuilt = notBuilt }
+	out.note = res.sync.note
 	if #notBuilt > 0 or not res.settled then
 		out.sync = res.sync
 		out.log = {}
@@ -1285,7 +1303,9 @@ Bridge.ContentAt = 0
 
 
 local Queue = {}
+-- Explicit ends: the length operator is unreliable once the front of the list has been emptied
 local QueueHead = 1
+local QueueTail = 0
 local QueuedInst = {}
 local Requested = {}
 local Syncing = nil
@@ -1313,7 +1333,7 @@ end
 
 --[[ Build Queue ]]
 local function Queued()
-	return #Queue - QueueHead + 1
+	return QueueTail - QueueHead + 1
 end
 
 Bridge.Queued = Queued
@@ -1495,7 +1515,7 @@ end
 local WorkerRunning = false
 
 local function Worker()
-	while QueueHead <= #Queue do
+	while QueueHead <= QueueTail do
 		local job = Queue[QueueHead]
 		Queue[QueueHead] = nil
 		QueueHead += 1
@@ -1505,19 +1525,37 @@ local function Worker()
 		end
 	end
 	table.clear(Queue)
-	QueueHead = 1
+	QueueHead,QueueTail = 1,0
 	WorkerRunning = false
 	Bridge.Busy = false
 	Bridge.Changed:Fire()
 end
 
 local function Enqueue(job)
-	table.insert(Queue,job)
+	QueueTail += 1
+	Queue[QueueTail] = job
 	if not WorkerRunning then
 		WorkerRunning = true
 		Bridge.Busy = true
 		task.spawn(Worker)
 	end
+end
+
+local FlushNo,FlushSeen,FlushLive = 0,0,true
+
+-- Asks Blender to evaluate its scene now and answer once every change has been sent. Messages arrive in order, so
+-- the answer proves nothing older is still on its way. Returns nil for add-ons too old to answer.
+function Bridge.Flush()
+	if not Bridge.Blender.flush then
+		return nil
+	end
+	FlushNo += 1
+	Connection.Send({ t = "flush",id = FlushNo })
+	return FlushNo
+end
+
+function Bridge.Flushed(id)
+	return FlushSeen >= id,FlushLive
 end
 
 --[[ Messages ]]
@@ -1545,7 +1583,7 @@ local function ClearAll()
 	Rigs.StopAll()
 	Camera.Reset()
 	table.clear(Queue)
-	QueueHead = 1
+	QueueHead,QueueTail = 1,0
 	table.clear(QueuedInst)
 	table.clear(Requested)
 	Syncing = nil
@@ -1561,7 +1599,7 @@ local function OnRaw(text)
 	end
 	local h = msg.header
 	local t = h.t
-	if t ~= "pong" and t ~= "stats" then
+	if t ~= "pong" and t ~= "stats" and t ~= "flushed" then
 		Bridge.ContentAt = os.clock()
 	end
 	if t == "tex" or t == "mesh" or t == "mat" or t == "asset" then
@@ -1623,6 +1661,8 @@ local function OnRaw(text)
 		Bridge.Changed:Fire()
 	elseif t == "pong" then
 		Connection.Pong(h.ts)
+	elseif t == "flushed" then
+		FlushSeen,FlushLive = tonumber(h.id) or FlushSeen,h.live ~= false
 	elseif t == "ids" then
 		AssetIds.Seed("mesh",h.meshes)
 		AssetIds.Seed("image",h.textures)
@@ -1785,7 +1825,7 @@ end
 function Bridge.Shutdown()
 	Connection.Shutdown()
 	table.clear(Queue)
-	QueueHead = 1
+	QueueHead,QueueTail = 1,0
 	Scene.Clear()
 	Store.Clear()
 end
@@ -2564,7 +2604,7 @@ return ImageDecode
 				<Content name="LinkedSource"><null/></Content>
 				<ProtectedString name="Source"><![CDATA[return {
 	NAME = "Blender Bridge",
-	VERSION = "2.1-agent",
+	VERSION = "2.2-agent",
 	ICON = "rbxassetid://106310079359588",
 }
 ]]></ProtectedString>
@@ -2879,10 +2919,9 @@ local function Fill(em,h,buf)
 				end
 			end
 			if #ids > 0 then
-				pcall(function()
-					em:SetVertexBones(vids[i + 1],ids)
-					em:SetVertexBoneWeights(vids[i + 1],weights)
-				end)
+				if pcall(em.SetVertexBones,em,vids[i + 1],ids) then
+					pcall(em.SetVertexBoneWeights,em,vids[i + 1],weights)
+				end
 			end
 			if i % 4096 == 4095 then
 				Scheduler.Step()
@@ -3833,21 +3872,28 @@ end
 
 Scene.RefreshLabels = ScheduleLabels
 
-function Scene.Bounds()
+-- World box around parts, rotation included: center and diagonal length
+function Scene.Box(parts)
 	local minV,maxV = Vector3.one * math.huge,-Vector3.one * math.huge
-	local found = false
-	for _,item in Scene.Items do
-		for _,part in item.parts do
-			local half = part.Size.Magnitude
-			minV = minV:Min(part.Position - Vector3.one * half)
-			maxV = maxV:Max(part.Position + Vector3.one * half)
-			found = true
-		end
+	for _,part in parts do
+		local cf,half = part.CFrame,part.Size / 2
+		local x,y,z = cf.XVector * half.X,cf.YVector * half.Y,cf.ZVector * half.Z
+		local reach = x:Abs() + y:Abs() + z:Abs()
+		minV = minV:Min(cf.Position - reach)
+		maxV = maxV:Max(cf.Position + reach)
 	end
-	if not found then
+	if #parts == 0 then
 		return nil,0
 	end
 	return (minV + maxV) / 2,(maxV - minV).Magnitude
+end
+
+function Scene.Bounds()
+	local parts = {}
+	for _,item in Scene.Items do
+		table.move(item.parts,1,#item.parts,#parts + 1,parts)
+	end
+	return Scene.Box(parts)
 end
 
 return Scene
@@ -4343,8 +4389,11 @@ function Store.GC(keep,protect)
 	return freed
 end
 
+-- Drops the data but keeps who's using it, so a rebuilt copy isn't collected as unused
 function Store.Forget(kind,key)
+	local refs = Refs[kind][key]
 	Destroy(kind,key)
+	Refs[kind][key] = refs
 end
 
 function Store.Have()
@@ -5057,6 +5106,12 @@ local function BuildModel(g,creator,replace,withTextures,status)
 	return model,nil,{ parts = built,ids = ids,meshes = meshList,images = imageList,surfaces = surfaces,anims = animList,animMeta = animMeta }
 end
 
+local function PlacedKey(asset,name)
+	return `{asset}|{name}`
+end
+
+-- Returns the output folder and a function that removes the copy being replaced. Copies are matched by asset and name:
+-- Blender's object ids change every session, so matching on those could remove an unrelated model.
 local function OutputFolder()
 	local folder = workspace:FindFirstChild(OUTPUT_NAME)
 	if not folder then
@@ -5066,12 +5121,19 @@ local function OutputFolder()
 	end
 	local existing = {}
 	for _,child in folder:GetChildren() do
-		local id = child:GetAttribute("BlenderId")
-		if id then
-			existing[id] = child
+		if child:GetAttribute("BlenderId") then
+			local key = PlacedKey(child:GetAttribute("AssetId") or "greybox",child.Name)
+			existing[key] = existing[key] or {}
+			table.insert(existing[key],child)
 		end
 	end
-	return folder,existing
+	return folder,function(asset,name)
+		local old = existing[PlacedKey(asset,name)]
+		local child = old and table.remove(old)
+		if child then
+			child:Destroy()
+		end
+	end
 end
 
 -- Greyboxes are copied straight from the preview, nothing is uploaded
@@ -5080,14 +5142,12 @@ function Upload.PlaceGreyboxes()
 	if #items == 0 then
 		return 0
 	end
-	local folder,existing = OutputFolder()
+	local folder,replaceOld = OutputFolder()
 	local offset = CFrame.new(Settings.UploadOffset())
 	for _,item in items do
 		local id = item.id
 		local preview = item.parts[1]
-		if existing[id] then
-			existing[id]:Destroy()
-		end
+		replaceOld("greybox",Scene.Desired[id].n)
 		local copy = preview:Clone()
 		copy.Name = Scene.Desired[id].n
 		copy.CFrame = offset * preview.CFrame
@@ -5106,7 +5166,7 @@ local function Place(results)
 	if #results == 0 then
 		return
 	end
-	local folder,existing = OutputFolder()
+	local folder,replaceOld = OutputFolder()
 	local offset = Settings.UploadOffset()
 	for _,r in results do
 		for i,source in r.parts do
@@ -5116,9 +5176,7 @@ local function Place(results)
 			local item = Scene.Items[id]
 			local d = Scene.Desired[id]
 			if item and d and item.asset == r.group.asset and #item.parts == #r.parts then
-				if existing[id] then
-					existing[id]:Destroy()
-				end
+				replaceOld(r.assetId,d.n)
 				local pivot = item.pivot or item.model.WorldPivot
 				local base = CFrame.new(offset) * pivot
 				local copy = r.model:Clone()
@@ -5147,7 +5205,7 @@ end
 
 
 --[[ Upload ]]
-function Upload.Run(jobs,creator,isCancelled,progress)
+function Upload.Run(jobs,creator,isCancelled,progress,withGreyboxes)
 	Upload.Busy = true
 	Bridge.Uploading = true
 	local who = AssetIds.Creator(creator)
@@ -5253,7 +5311,10 @@ function Upload.Run(jobs,creator,isCancelled,progress)
 	if not placed then
 		Bridge.Log("Couldn't place uploaded copies: " .. tostring(perr),true)
 	end
-	local boxed,berr = pcall(Upload.PlaceGreyboxes)
+	local boxed,berr = true,nil
+	if withGreyboxes then
+		boxed,berr = pcall(Upload.PlaceGreyboxes)
+	end
 	if not boxed then
 		Bridge.Log("Couldn't place greyboxes: " .. tostring(berr),true)
 	end

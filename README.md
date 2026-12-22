@@ -14,8 +14,8 @@ This is an agent-focused build of BlenderBridge. On top of the original live pre
 
 | File | What it is |
 |---|---|
-| `BlenderBridge.rbxmx` | Roblox Studio plugin (v2.1-agent) |
-| `blender_bridge.zip` | Blender add-on / extension (v1.2.0) |
+| `BlenderBridge.rbxmx` | Roblox Studio plugin (v2.2-agent) |
+| `blender_bridge.zip` | Blender add-on / extension (v1.3.0) |
 | `skills/blender-roblox-bridge/SKILL.md` | Optional: instructions an AI agent loads to use the bridge |
 | `THIRD_PARTY_NOTICES.md` | License of the PNG library bundled in the plugin |
 
@@ -116,7 +116,7 @@ print(api.Call:Invoke("connect", { timeout = 45 }))  -- connect and wait for the
 |---|---|
 | `status` | Connection, Blender file, sync state, stats, settings, recent log |
 | `instances` / `connect` / `disconnect` | List Blender windows and connect to one (`{ file = "scene.blend" }` or `{ port = 51581 }` when several are open) |
-| `waitSynced { timeout, quiet }` | Wait until everything Blender sent has been built in Studio; call it after every Blender edit |
+| `waitSynced { timeout }` | Wait until Blender confirms every change was sent and Studio has built it (`verify` does this too) |
 | `verify { object }` | One call after each edit: waits for the sync, lists only what failed to arrive, and frames the object for a screenshot |
 | `objects { filter }` | Objects in the preview: built/pending, triangle count, saved `assetId`, rig and animations, Studio instance path |
 | `groups` | What an upload would publish, and which existing asset each one would update |

@@ -10,7 +10,7 @@ BlenderBridge mirrors the open Blender scene into Studio (`Workspace.BlenderBrid
 - **Blender MCP**, Python tool (`execute_blender_code`): `bpy` plus the add-on's helpers, `bb`.
 - **Roblox Studio MCP**, `execute_luau` with `datamodel_type = "Edit"`: the plugin's API, `call`.
 
-Needs add-on 1.2+ and plugin 2.1+. Older versions lack `bb.check` and `verify`; use `waitSynced`, `objects` and `focus` instead.
+Needs add-on 1.3+ and plugin 2.2+. If `bb.check` or `verify` is missing, ask the user to update both.
 
 ## Connect (once per session)
 
@@ -44,7 +44,7 @@ Do as much as possible per call: build a whole asset in one script, and end that
    ```lua
    return game:GetService("CoreGui").BlenderBridgeAgent.Call:Invoke("verify", { object = "Crate" })
    ```
-   Done when `settled` is true and `notBuilt` is empty. Leave out `object` to frame everything.
+   Done when `settled` is true and `notBuilt` is empty. It waits for Blender to confirm every change was sent, so no sleeps are needed. If `settled` is false, `note` says why (usually Blender is still baking): call it again. Leave out `object` to frame everything.
 3. **Look** with `screen_capture`. Studio's view is what counts, since its lighting and materials differ from Blender's. Look from a second angle before calling a shape finished: pass `camera_position` and `look_at_position`, using `center` and `size` from step 2.
 
 Compare against the request or reference, fix the largest error first, and repeat. While blocking out, Blender's own viewport image is enough; go to Studio once shape or material matters.
@@ -64,7 +64,7 @@ Compare against the request or reference, fix the largest error first, and repea
 
 **Rigs.** A mesh with an Armature modifier arrives skinned, and its actions become animations. Apply bone scale and rotation, use at most 4 bones per vertex, and don't weight the root bone. Preview with `playAnim { object = "Dog", anim = "Walk" }`.
 
-**Boxes.** A plain 8-corner box is flagged as a greybox and isn't uploaded. Use a Part for it, or `placeGreyboxes`.
+**Boxes.** A plain 8-corner box doesn't need a mesh asset. Run `settings { set = { greyboxParts = true } }` and such boxes preview as Parts, are skipped by uploads, and are copied into the place with `placeGreyboxes`. The setting is off by default and stays on until changed.
 
 **Big scenes.** Sync one collection at a time: `bb.configure(scope="COLLECTION", collection="Props")`.
 
@@ -96,5 +96,5 @@ When finished, run `disconnect` to clear the preview. It is never saved with the
 | Object isn't in the preview | It's hidden, outside the sync scope, or has no faces |
 | Texture missing or flat | Read the material's issues in `bb.check()`; it usually needs baking |
 | "CreateAssetAsync ... not available yet" | The user must enable **CreateAssetAsync Luau API** in File > Beta Features and restart Studio |
-| "Nothing to upload" | Not synced yet, out of scope, or a greybox |
+| "Nothing to upload" | Not synced yet, out of scope, or a plain box while `greyboxParts` is on |
 | Needs an access token | Blender is on another computer. The user copies the token from the add-on's preferences into the plugin setting `token` |
