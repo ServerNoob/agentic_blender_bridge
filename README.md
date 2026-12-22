@@ -10,6 +10,23 @@ This is an agent-focused build of BlenderBridge. On top of the original live pre
 
 ---
 
+## Quick install for Claude
+
+**Claude Code (terminal, or the Code tab of the Claude app):**
+
+```
+/plugin marketplace add ServerNoob/agentic_blender_bridge
+/plugin install blender-roblox-bridge@blender-roblox-bridge
+```
+
+To get new versions automatically, open `/plugin` > Marketplaces > blender-roblox-bridge and turn on auto-update.
+
+**Claude app or claude.ai:** Customize > Plugins > Add > Add marketplace, enter `ServerNoob/agentic_blender_bridge`, and add the blender-roblox-bridge plugin.
+
+This installs the agent skill and downloads the Studio plugin and Blender add-on with it, but doesn't put those two into Studio and Blender. Ask Claude to "install BlenderBridge", or follow [Setup](#setup). Either way, turn on the Studio beta in step 1 yourself if you want to upload.
+
+---
+
 ## What's in this repo
 
 | File | What it is |
@@ -17,6 +34,7 @@ This is an agent-focused build of BlenderBridge. On top of the original live pre
 | `BlenderBridge.rbxmx` | Roblox Studio plugin (v2.2-agent) |
 | `blender_bridge.zip` | Blender add-on / extension (v1.3.0) |
 | `skills/blender-roblox-bridge/SKILL.md` | Optional: instructions an AI agent loads to use the bridge |
+| `.claude-plugin/` | Makes this repo a Claude plugin marketplace. Raise `version` in `plugin.json` with every release, or installed copies won't update |
 | `THIRD_PARTY_NOTICES.md` | License of the PNG library bundled in the plugin |
 
 ## Requirements
@@ -161,7 +179,7 @@ bb.set_asset_id("Crate", "123456")             # make the next upload version th
 
 ### Agent skill
 
-`skills/blender-roblox-bridge/SKILL.md` teaches an agent the full loop: connect, edit and `check`, `verify` and screenshot, then upload or re-version, plus the modeling rules Roblox needs. Copy the `blender-roblox-bridge` folder into your agent's skills (for Claude Code, `~/.claude/skills/`).
+`skills/blender-roblox-bridge/SKILL.md` teaches an agent the full loop: connect, edit and `check`, `verify` and screenshot, then upload or re-version, plus the modeling rules Roblox needs. In Claude, use the [quick install](#quick-install-for-claude). For other agents, copy the `blender-roblox-bridge` folder into the agent's skills folder.
 
 ---
 

@@ -10,7 +10,7 @@ BlenderBridge mirrors the open Blender scene into Studio (`Workspace.BlenderBrid
 - **Blender MCP**, Python tool (`execute_blender_code`): `bpy` plus the add-on's helpers, `bb`.
 - **Roblox Studio MCP**, `execute_luau` with `datamodel_type = "Edit"`: the plugin's API, `call`.
 
-Needs add-on 1.3+ and plugin 2.2+. If `bb.check` or `verify` is missing, ask the user to update both.
+Needs add-on 1.3+ and plugin 2.2+. If either is missing or older (no `bb`, `bb.check` or `verify`), offer to install both. When this skill came from the plugin marketplace, the files are two folders above this one: copy `BlenderBridge.rbxmx` into Studio's Plugins folder (macOS `~/Documents/Roblox/Plugins`, Windows `%LOCALAPPDATA%\Roblox\Plugins`) and restart Studio; with Blender closed, run `blender --command extension install-file -r user_default -e blender_bridge.zip`. Otherwise get them from https://github.com/ServerNoob/agentic_blender_bridge.
 
 ## Connect (once per session)
 

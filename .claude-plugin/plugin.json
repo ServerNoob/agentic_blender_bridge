@@ -1,0 +1,22 @@
+{
+  "name": "blender-roblox-bridge",
+  "version": "2.2.0",
+  "description": "Build 3D models in Blender for Roblox: live preview in Roblox Studio, readiness checks, and asset uploads, driven by an AI agent.",
+  "author": {
+    "name": "Server Noob"
+  },
+  "homepage": "https://github.com/ServerNoob/agentic_blender_bridge",
+  "repository": "https://github.com/ServerNoob/agentic_blender_bridge",
+  "license": "MIT",
+  "keywords": [
+    "3d-modeling",
+    "assets",
+    "blender",
+    "meshes",
+    "rigging",
+    "roblox",
+    "roblox-studio",
+    "studio-mcp",
+    "textures"
+  ]
+}
