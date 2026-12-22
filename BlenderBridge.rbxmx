@@ -567,7 +567,16 @@ local function Command(name,doc,fn)
 	table.insert(Docs,{ name = name,doc = doc })
 end
 
-Command("help","List every command and its arguments.",function()
+Command("help","List every command and its arguments. args: { command = name } documents just that one.",function(args)
+	if args.command then
+		local want = string.lower(tostring(args.command))
+		for _,d in Docs do
+			if string.lower(d.name) == want then
+				return d
+			end
+		end
+		error(`Unknown command {args.command}`,0)
+	end
 	return {
 		apiVersion = API_VERSION,
 		plugin = `{Info.NAME} {Info.VERSION}`,
@@ -616,7 +625,7 @@ Command("status","Connection, Blender info, preview/sync state, upload state, se
 			job = if CurrentJob then CurrentJob.id else nil,
 			outputFolder = `Workspace.{Upload.OUTPUT_NAME}`,
 		},
-		settings = Settings.Values,
+		settings = Settings.Public(),
 		log = lines,
 	}
 end)
@@ -630,7 +639,7 @@ Command("connect","Connect to a Blender window and (by default) wait until its s
 	Instances.Scan()
 	local list = Instances.List
 	if #list == 0 then
-		error(Instances.LastError and `Studio blocked the scan: {Instances.LastError}` or "No Blender windows found. Open Blender with the BlenderBridge add-on enabled (server started).",0)
+		error(Instances.LastError and `Couldn't reach Blender: {Instances.LastError}` or "No Blender windows found. Open Blender with the BlenderBridge add-on enabled (server started).",0)
 	end
 	local pick
 	for _,info in list do
@@ -974,10 +983,10 @@ Command("settings","Read settings, or change them with args { set = { key = valu
 				error(`{key} must be a {typeof(default)}`,0)
 			end
 			Settings.Set(key,value)
-			changed[key] = value
+			changed[key] = if key == "token" then Settings.Public().token else value
 		end
 	end
-	return { settings = Settings.Values,defaults = Settings.Defaults,changed = changed }
+	return { settings = Settings.Public(),defaults = Settings.Defaults,changed = changed }
 end)
 
 Command("log","Recent plugin log lines. args: { n = 30 }",function(args)
@@ -1085,6 +1094,43 @@ Command("focus","Point the Studio camera at the preview (or one object) so a scr
 	cam.CFrame = CFrame.lookAt(eye,center)
 	cam.Focus = CFrame.new(center)
 	return { center = center,size = size }
+end)
+
+Command("verify","One call after each Blender edit: waits for the sync, reports only what's wrong, and aims the Studio camera ready for a screenshot. args: { object? = name to frame (default: whole preview), focus = true, distance? = multiplier (1), timeout = 30, quiet = 1.5 }. ok=true with settled=true and notBuilt empty means everything arrived.",function(args)
+	local res = Commands.waitsynced(args)
+	local notBuilt,total,tris = {},0,0
+	for id,d in Scene.Desired do
+		total += 1
+		local item = Scene.Items[id]
+		if not item or Scene.Pending[id] then
+			table.insert(notBuilt,d.n or id)
+		end
+		for _,key in (if item then item.partMesh or {} else {}) do
+			local m = Store.Mesh[key]
+			tris += if m then m.tris or 0 else 0
+		end
+	end
+	table.sort(notBuilt)
+	local out = { settled = res.settled,objects = total,tris = tris,notBuilt = notBuilt }
+	if #notBuilt > 0 or not res.settled then
+		out.sync = res.sync
+		out.log = {}
+		for i = math.max(1,#Bridge.Lines - 4),#Bridge.Lines do
+			table.insert(out.log,Bridge.Lines[i])
+		end
+	end
+	if args.object ~= nil and not FindItemId(args.object) then
+		error(`{args.object} isn't in the preview: check its name, visibility and the add-on's sync scope`,0)
+	end
+	if args.focus ~= false and total > 0 then
+		local ok,view = pcall(Commands.focus,{ object = args.object,distance = args.distance })
+		if ok then
+			out.center,out.size = view.center,view.size
+		else
+			out.focusError = tostring(view)
+		end
+	end
+	return out
 end)
 
 --[[ Dispatch ]]
@@ -2114,7 +2160,7 @@ function Connection.Connect(target)
 	SetState("Connecting",url)
 	ConnectStarted = os.clock()
 	local ok,c = pcall(function()
-		return HttpService:CreateWebStreamClient(Enum.WebStreamClientType.WebSocket,{ Url = url })
+		return HttpService:CreateWebStreamClient(Enum.WebStreamClientType.WebSocket,{ Url = url,Headers = Settings.Headers() })
 	end)
 	if not ok then
 		SetState("Error",tostring(c))
@@ -2485,33 +2531,10 @@ return History
 		<Item class="ModuleScript" referent="RBX385752ADC0374FA18E5730782DD325E9">
 			<Properties>
 				<Content name="LinkedSource"><null/></Content>
-				<ProtectedString name="Source"><![CDATA[local PNG = require(script.Parent.vendor.png)
-local JPEG = require(script.Parent.vendor.JPEG)
-local Scheduler = require(script.Parent.Scheduler)
+				<ProtectedString name="Source"><![CDATA[-- vendor/png is png-luau (MIT, Copyright (c) 2025 sircfenner); see THIRD_PARTY_NOTICES.md
+local PNG = require(script.Parent.vendor.png)
 
 local ImageDecode = {}
-
-local function FromJpeg(data,w,h)
-	local img = JPEG.CreateJPEGfromString(buffer.tostring(data),false,false,true)
-	assert(img and img.ImageWidth == w and img.ImageHeight == h,"JPEG decode failed")
-	local out = buffer.create(w * h * 4)
-	local rows = img.ImageData
-	local o = 0
-	for y = 1,h do
-		for x = 1,w do
-			local px = rows[x][y]
-			buffer.writeu8(out,o,math.clamp(math.floor(px[1] + 0.5),0,255))
-			buffer.writeu8(out,o + 1,math.clamp(math.floor(px[2] + 0.5),0,255))
-			buffer.writeu8(out,o + 2,math.clamp(math.floor(px[3] + 0.5),0,255))
-			buffer.writeu8(out,o + 3,255)
-			o += 4
-		end
-		if y % 32 == 0 then
-			Scheduler.Step()
-		end
-	end
-	return out
-end
 
 function ImageDecode.Decode(enc,data,w,h)
 	if enc == "rgba" then
@@ -2521,8 +2544,6 @@ function ImageDecode.Decode(enc,data,w,h)
 		local img = PNG.decode(data)
 		assert(img.width == w and img.height == h,"PNG size mismatch")
 		return img.pixels
-	elseif enc == "jpg" then
-		return FromJpeg(data,w,h)
 	end
 	error("unknown texture encoding " .. tostring(enc))
 end
@@ -2543,7 +2564,7 @@ return ImageDecode
 				<Content name="LinkedSource"><null/></Content>
 				<ProtectedString name="Source"><![CDATA[return {
 	NAME = "Blender Bridge",
-	VERSION = "2.0-agent",
+	VERSION = "2.1-agent",
 	ICON = "rbxassetid://106310079359588",
 }
 ]]></ProtectedString>
@@ -2584,7 +2605,7 @@ local Blocked = nil
 --[[ Discovery ]]
 local function Probe(port)
 	local ok,res = pcall(function()
-		return HttpService:RequestAsync({ Url = `http://{Settings.Get("host")}:{port}/info`,Method = "GET" })
+		return HttpService:RequestAsync({ Url = `http://{Settings.Get("host")}:{port}/info`,Method = "GET",Headers = Settings.Headers() })
 	end)
 	if not ok then
 		local err = tostring(res)
@@ -2595,6 +2616,9 @@ local function Probe(port)
 		return nil
 	end
 	if not res.Success then
+		if res.StatusCode == 401 then
+			Blocked = "Blender needs its access token: copy it from the add-on preferences and set the plugin setting token"
+		end
 		return nil
 	end
 	local okJson,data = pcall(function()
@@ -3880,6 +3904,7 @@ local Settings = {}
 Settings.Defaults = {
 	host = "localhost",
 	port = 51580,
+	token = "",
 	scale = 1,
 	offset = "0, 0, 0",
 	groupByCollection = true,
@@ -3955,6 +3980,19 @@ function Settings.UploadOffset()
 		table.insert(nums,tonumber(n) or 0)
 	end
 	return Vector3.new(nums[1] or 0,nums[2] or 0,nums[3] or 0)
+end
+
+-- Add-ons listening on the local network only accept other computers that send their access token
+function Settings.Headers()
+	local token = Settings.Values.token
+	return if token ~= "" then { ["X-BlenderBridge-Token"] = token } else nil
+end
+
+-- For anything shown to agents or logs: says whether a token is set, never what it is
+function Settings.Public()
+	local out = table.clone(Settings.Values)
+	out.token = if out.token ~= "" then "(set)" else ""
+	return out
 end
 
 return Settings
@@ -5260,7 +5298,32 @@ return Upload
 			<Item class="ModuleScript" referent="RBX2A9A0735A8F440CFA29235E91A9650E2">
 				<Properties>
 					<Content name="LinkedSource"><null/></Content>
-					<ProtectedString name="Source"><![CDATA[--!native
+					<ProtectedString name="Source"><![CDATA[--[[
+png-luau: https://github.com/sircfenner/png-luau
+
+The MIT License (MIT)
+
+Copyright (c) 2025 sircfenner
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in
+all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+THE SOFTWARE.
+]]
+--!native
 --!optimize 2
 
 local Types = require(script.Types)

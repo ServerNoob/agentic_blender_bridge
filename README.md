@@ -1,4 +1,3 @@
-[README.md](https://github.com/user-attachments/files/33328779/README.md)
 # BlenderBridge (agent-ready)
 
 Live-preview your Blender scene inside Roblox Studio, then publish it as Roblox Model assets, by hand or fully automated by an AI agent.
@@ -9,23 +8,22 @@ This is an agent-focused build of BlenderBridge. On top of the original live pre
 - **Helper functions in the Blender add-on** that agents can reach from Blender's Python.
 - An optional **agent skill** describing the full Blender → Studio workflow for Claude (or any agent using the Blender MCP and the Roblox Studio MCP).
 
-> Based on the original BlenderBridge project by **[RonnieJackson507](https://github.com/RonnieJackson507/Blender-Roblox-Studio-Automation-Pipeline)**. Released under the MIT license;
-
 ---
 
 ## What's in this repo
 
 | File | What it is |
 |---|---|
-| `BlenderBridge.rbxmx` | Roblox Studio plugin (v2.0-agent) |
-| `blender_bridge.zip` | Blender add-on / extension (v1.1.0) |
-| `SKILL.md` | Optional: instructions an AI agent loads to use the bridge |
+| `BlenderBridge.rbxmx` | Roblox Studio plugin (v2.1-agent) |
+| `blender_bridge.zip` | Blender add-on / extension (v1.2.0) |
+| `skills/blender-roblox-bridge/SKILL.md` | Optional: instructions an AI agent loads to use the bridge |
+| `THIRD_PARTY_NOTICES.md` | License of the PNG library bundled in the plugin |
 
 ## Requirements
 
 - **Roblox Studio**, signed in. Uploads need the **CreateAssetAsync Luau API** beta feature (step 1).
 - **Blender 4.2 or newer**, which supports extensions.
-- Both programs on the same computer. Studio connects to Blender over `localhost`; the add-on can listen on the local network if you change its setting.
+- Both programs on the same computer. Studio connects to Blender over `localhost`; the add-on can listen on the local network if you change its setting (see [Security](#security)).
 
 ---
 
@@ -64,7 +62,7 @@ If you skip this, the live preview still works, but uploads fail with:
 4. Make sure **BlenderBridge** is enabled under **Add-ons**.
 5. Optional, in the add-on's preferences:
    - **First Port** (default `51580`). Each Blender window takes the first free port in the 8 ports from here, so Studio can list several open windows.
-   - **Listen On:** *This computer only* (default) or *Local network*.
+   - **Listen On:** *This computer only* (default) or *Local network* (needs an access token, see [Security](#security)).
    - **Start Server Automatically** (default on).
 
 The add-on's panel is in the 3D Viewport sidebar: press **N** and open the **Bridge** tab. From there you can start/stop the server, toggle **Live Sync**, choose what syncs (*Visible*, *Selected* or one *Collection*), and set texture options.
@@ -110,6 +108,7 @@ The plugin creates `game.CoreGui.BlenderBridgeAgent`, which contains a `Bindable
 ```lua
 local api = game:GetService("CoreGui"):WaitForChild("BlenderBridgeAgent")
 print(api.Call:Invoke("help"))                       -- every command and its arguments
+print(api.Call:Invoke("help", { command = "upload" })) -- just one
 print(api.Call:Invoke("connect", { timeout = 45 }))  -- connect and wait for the first sync
 ```
 
@@ -118,6 +117,7 @@ print(api.Call:Invoke("connect", { timeout = 45 }))  -- connect and wait for the
 | `status` | Connection, Blender file, sync state, stats, settings, recent log |
 | `instances` / `connect` / `disconnect` | List Blender windows and connect to one (`{ file = "scene.blend" }` or `{ port = 51581 }` when several are open) |
 | `waitSynced { timeout, quiet }` | Wait until everything Blender sent has been built in Studio; call it after every Blender edit |
+| `verify { object }` | One call after each edit: waits for the sync, lists only what failed to arrive, and frames the object for a screenshot |
 | `objects { filter }` | Objects in the preview: built/pending, triangle count, saved `assetId`, rig and animations, Studio instance path |
 | `groups` | What an upload would publish, and which existing asset each one would update |
 | `account` | The signed-in user and their groups |
@@ -152,6 +152,7 @@ bb = bpy.app.driver_namespace["blender_bridge"]
 bb.status()                                    # server, Studio sessions, settings, stats, warnings, errors
 bb.configure(scope="COLLECTION", collection="Props", max_texture_size=2048)
 bb.push()                                      # sync now (useful with Live Sync off)
+bb.check()                                     # Roblox readiness: triangles, materials, UVs, holes, pivots, unlinked copies
 bb.asset_ids()                                 # Roblox ids saved in this .blend
 bb.set_asset_id("Crate", "123456")             # make the next upload version this existing asset
 ```
@@ -160,7 +161,16 @@ bb.set_asset_id("Crate", "123456")             # make the next upload version th
 
 ### Agent skill
 
-`skills/blender-roblox-bridge/SKILL.md` teaches an agent the full loop: preflight checks, edit → `waitSynced` → verify, uploading and re-versioning, and troubleshooting. Add it to your agent's skills (for Claude, as a skill) so it knows how to use the bridge without being told each time.
+`skills/blender-roblox-bridge/SKILL.md` teaches an agent the full loop: connect, edit and `check`, `verify` and screenshot, then upload or re-version, plus the modeling rules Roblox needs. Copy the `blender-roblox-bridge` folder into your agent's skills (for Claude Code, `~/.claude/skills/`).
+
+---
+
+## Security
+
+- By default the add-on only listens on this computer.
+- Connections from web pages are refused, so a site open in your browser can't read your scene.
+- **Local network** mode requires an access token from every other computer. Copy it from the add-on's preferences, then set it in Studio's command bar: `game.CoreGui.BlenderBridgeAgent.Call:Invoke("settings", { set = { host = "192.168.1.20", token = "..." } })`. Traffic isn't encrypted, so only use this on a network you trust.
+- Other programs running on this computer can connect without a token.
 
 ---
 
@@ -179,4 +189,4 @@ bb.set_asset_id("Crate", "123456")             # make the next upload version th
 
 ## License
 
-MIT. See `LICENSE`. Based on the original BlenderBridge project;
+MIT. See `LICENSE`. The plugin bundles [png-luau](https://github.com/sircfenner/png-luau), also MIT; see `THIRD_PARTY_NOTICES.md`.
