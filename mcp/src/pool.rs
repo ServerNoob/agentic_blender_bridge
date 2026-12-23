@@ -52,7 +52,7 @@ impl Pool {
         }
         let b = match name {
             "main" => Blender::start(name, None, false, true)?,
-            "user" => Blender::live(),
+            n if is_window(n) => Blender::window(n)?,
             _ => {
                 let open: Vec<&str> = all.iter().map(|s| s.0.as_str()).collect();
                 return say(format!("No session named '{name}'. Open: {}. Make one with session action=new", if open.is_empty() { "none".into() } else { open.join(", ") }));
@@ -64,7 +64,7 @@ impl Pool {
 
     pub fn create(&self, name: &str, file: Option<&Path>, clean: bool) -> Res<Arc<Blender>> {
         let mut all = self.sessions.lock().unwrap();
-        if name == "user" || all.iter().any(|s| s.0 == name) {
+        if is_window(name) || all.iter().any(|s| s.0 == name) {
             return say(format!("Session '{name}' already exists"));
         }
         if all.iter().filter(|s| !s.1.is_live()).count() >= MAX_SESSIONS {
@@ -80,8 +80,11 @@ impl Pool {
         match all.iter().position(|s| s.0 == name) {
             Some(i) => {
                 let old = all[i].1.clone();
+                if old.is_live() && old.alive() {
+                    return say("That's the user's own Blender: it can't be restarted from here");
+                }
                 // -- If it still answers, nothing has to be lost
-                if old.alive() && !old.is_live() && !old.is_busy() {
+                if old.alive() && !old.is_busy() {
                     if let Some(tmp) = old.hello()["tmp"].as_str() {
                         let dir = Path::new(tmp).join("cp_now");
                         let _ = std::fs::create_dir_all(&dir);
@@ -145,10 +148,15 @@ impl Pool {
     }
 }
 
+/// Whether a session name means a window the user has open
+pub fn is_window(name: &str) -> bool {
+    name == "user" || name.starts_with("user:")
+}
+
 /// A new Blender in place of a dead or stuck one, with the scene from its last undo point
 fn revive(old: &Blender) -> Res<Arc<Blender>> {
     if old.is_live() {
-        return say("That's the user's own Blender: it can't be restarted from here");
+        return Ok(Arc::new(Blender::window(&old.name)?));
     }
     old.kill();
     let new = Blender::start(&old.name, None, old.clean, true)?;

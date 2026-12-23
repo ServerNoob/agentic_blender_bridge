@@ -1,7 +1,7 @@
 //! What the agent sees: the tools, their descriptions, and the ones that need more than one Blender.
 
-use crate::blender::{find, quiet, Blender};
-use crate::pool::{spread, text, Pool};
+use crate::blender::{find, quiet, windows, Blender};
+use crate::pool::{is_window, spread, text, Pool};
 use crate::util::*;
 use serde_json::{json, Map, Value};
 use std::process::{Command, Stdio};
@@ -9,7 +9,7 @@ use std::sync::OnceLock;
 
 type Args = Map<String, Value>;
 
-pub const INSTRUCTIONS: &str = "Blender for building Roblox models. It runs without a window; use look to see. 1 unit = 1 stud, Z up, front is -Y.
+pub const INSTRUCTIONS: &str = "Blender for building Roblox models. It runs without a window; use look to see. When the user wants you in the Blender they have open, or asks about what they selected there, pass session=user everywhere. 1 unit = 1 stud, Z up, front is -Y.
 Work in this order: plan the parts and how they connect; block out with bl helpers in one script and pass look; compare with the reference or request and fix the largest error first; details and materials; check until clean; save.
 Trust check over pictures for gaps and contact. With a reference picture, put the proportions in P and let tune find them instead of adjusting by eye. If a shape could go several ways, use variants. Join static parts into one object with one material, origin at the bottom (bl.pivot).";
 
@@ -21,10 +21,10 @@ pub fn tools() -> &'static Vec<Tool> {
     T.get_or_init(|| {
         let n = at_once();
         let (s, num, yes) = (json!({"type": "string"}), json!({"type": "number"}), json!({"type": "boolean"}));
-        let session = json!({"type": "string", "description": "Which Blender. Default main; user = the window the user has open"});
+        let session = json!({"type": "string", "description": "Which Blender. Default main; user = the Blender window the user has open"});
         let target = json!({"description": "Object or collection name(s). Default: everything visible", "anyOf": [s, {"type": "array", "items": s}]});
         let view = json!({"anyOf": [s, {"type": "array", "items": num}]});
-        let views = json!({"description": "front, back, left, right, top, bottom, low, three_quarter, three_quarter_back, camera, or a direction [x, y, z] towards the viewer", "type": "array", "items": view});
+        let views = json!({"description": "front, back, left, right, top, bottom, low, three_quarter, three_quarter_back, camera, user (what they see in session user), or a direction [x, y, z] towards the viewer", "type": "array", "items": view});
         let shading = json!({"type": "string", "enum": ["material", "render", "clay", "parts", "wire", "normals"],
             "description": "material: textures under even light (default). render: the scene's own lights. clay: shape. parts: a color per object. wire: topology. normals: red = facing the wrong way"});
         let reference = json!({"description": "Path of a picture showing the front, or several: {\"front\": path, \"right\": path}", "anyOf": [s, {"type": "object"}]});
@@ -131,9 +131,6 @@ pub fn handle(pool: &Pool, ctx: &Ctx, name: &str, mut a: Args) -> Res<Value> {
         "variants" => variants(pool, ctx, &a),
         "tune" => {
             let main = pool.get(session_of(&a))?;
-            if main.is_live() {
-                return say("tune works in its own Blenders: use another session, then merge or show the result");
-            }
             crate::tune::tune(pool, ctx, &main, &a)
         }
         "session" => session(pool, ctx, a),
@@ -156,6 +153,9 @@ fn on(pool: &Pool, ctx: &Ctx, tool: &str, mut a: Args, limit: f64) -> Res<Value>
     let b = pool.get(&name)?;
     match b.call(ctx, tool, a.into(), limit) {
         Err(Fail::Crash) => {
+            if b.is_live() {
+                return say("The user's Blender window closed before it answered. Ask them to open it again");
+            }
             let why = b.tail();
             pool.get(&name)?;
             say(format!("Blender crashed and was restarted from the last undo point, so the last change is gone. Try it a different way.\n{}", why.chars().rev().take(500).collect::<Vec<_>>().into_iter().rev().collect::<String>()))
@@ -201,6 +201,7 @@ fn variants(pool: &Pool, ctx: &Ctx, a: &Args) -> Res<Value> {
         }
         let file = batch.join(format!("{}.blend", i + 1));
         b.call(ctx, "save_copy", json!({"file": file}), 120.0)?;
+        std::fs::write(file.with_extension("py"), scripts[i])?;
         ctx.progress(&format!("{} of {} variants done", ended.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1, scripts.len()));
         // -- Moved out: that Blender's own folder may go away
         let pic = batch.join(format!("{}.png", i + 1));
@@ -267,6 +268,10 @@ fn session(pool: &Pool, ctx: &Ctx, a: Args) -> Res<Value> {
             if out.is_empty() {
                 out.push("No Blender running yet; the first tool call starts 'main'".into());
             }
+            // -- By process id: "user" and "user:123" can be the same window
+            for (w, _) in windows() {
+                out.push(format!("Open window: {}", w.label()));
+            }
             out.push(format!("Up to {} variants run at the same time on this computer", at_once()));
             Ok(json!({"text": out.join("\n")}))
         }
@@ -280,11 +285,11 @@ fn session(pool: &Pool, ctx: &Ctx, a: Args) -> Res<Value> {
             }
             pool.create(&name, file.as_deref(), a.get("studio") != Some(&Value::Bool(true)))?.call(ctx, "inspect", json!({}), 180.0)
         }
-        "open" => send("open_file", json!({"path": need()?})),
+        "open" => send("open_file", json!({"path": need()?, "overwrite": get("overwrite")})),
         "save" => send("save", json!({"path": path.as_ref().map(full), "overwrite": get("overwrite")})),
         "import" => send("import_file", json!({"path": need()?})),
         "export" => send("export", json!({"path": need()?, "target": get("target"), "overwrite": get("overwrite")})),
-        "undo" => send("undo", json!({"steps": get("number")})),
+        "undo" => send("undo", json!({"steps": get("number"), "overwrite": get("overwrite")})),
         "merge" => {
             let source = a.get("source").and_then(Value::as_str).filter(|s| *s != name).ok_or(Fail::Say("Pass source: the session to take objects from".into()))?;
             let file = folder().join(format!("part{}.blend", number()));
@@ -300,6 +305,11 @@ fn session(pool: &Pool, ctx: &Ctx, a: Args) -> Res<Value> {
                 have.sort();
                 return say(if have.is_empty() { "No variants yet: run variants first".into() } else { format!("Pass number: one of {have:?}") });
             };
+            if is_window(&name) {
+                // -- Loading the variant's file would replace the user's whole scene; running its script is a normal step
+                let code = std::fs::read_to_string(file.with_extension("py"))?;
+                return send("run", json!({"code": code, "timeout": 600, "label": format!("adopt variant {n}")}));
+            }
             send("load_state", json!({"file": file, "label": format!("adopt variant {n}")}))
         }
         "restart" => {
@@ -310,8 +320,12 @@ fn session(pool: &Pool, ctx: &Ctx, a: Args) -> Res<Value> {
             let b = pool.remove(&name)?;
             let kept = b.close();
             pool.variants.lock().unwrap().remove(&name);
+            if b.is_live() {
+                return Ok(json!({"text": "Disconnected. The user's Blender stays open"}));
+            }
             Ok(json!({"text": format!("Closed {name}{}", kept.map(|f| format!(". Unsaved work was kept in {f}")).unwrap_or_default())}))
         }
+        "show" if is_window(&name) => say("The user already sees this one"),
         "show" => {
             let file = text(&send("save_shown", json!({"folder": home().join("shown"), "name": name}))?).to_string();
             let exe = find()?;
@@ -330,7 +344,7 @@ fn session(pool: &Pool, ctx: &Ctx, a: Args) -> Res<Value> {
                 }
             };
             quiet(&mut cmd).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn()?;
-            Ok(json!({"text": format!("Opened a copy in a normal Blender window: {file}. Changes the user makes there don't come back unless you open that file")}))
+            Ok(json!({"text": format!("Opened a copy in a normal Blender window: {file}. To keep working in it together with the user, use session=user once it's open")}))
         }
         other => say(format!("Unknown action {other}")),
     }

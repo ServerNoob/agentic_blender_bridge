@@ -12,7 +12,7 @@ import tempfile
 import threading
 import time
 import traceback
-from contextlib import redirect_stdout
+from contextlib import contextmanager, redirect_stdout
 
 import bmesh
 import bpy
@@ -43,6 +43,8 @@ class State:
     dirty = False
     live = False        # running in the window the user has open
     why = ""
+    back = False        # whether the last failed step there was taken back
+    steps = []          # in that window: (label, step number before it, what the scene looked like after it)
     script = None       # the Watchdog of the script that is running, so it can be cancelled
 
 
@@ -79,10 +81,11 @@ def load(file):
     bpy.ops.wm.open_mainfile(filepath=file, load_ui=False)
 
 
-def undo(steps=1):
-    not_live()
+def undo(steps=1, overwrite=False):
     if steps < 1:
         raise Fail("number is how many steps to undo, 1 or more")
+    if State.live:
+        return window_undo(steps, overwrite)
     if len(State.checkpoints) < steps:
         raise Fail(f"Only {len(State.checkpoints)} checkpoints left")
     for _ in range(steps):
@@ -91,19 +94,138 @@ def undo(steps=1):
     return {"text": f"Back to before: {label}\n" + scene_line()}
 
 
-def not_live():
-    if State.live:
-        raise Fail("Not in the user's own window: it could discard their work. Ask them to do it, or work in another session")
+# ---------------------------------------------------------------- the window the user has open
+
+def window_call(tool, args):
+    """Runs a tool in the user's window: with a 3D view as context, and leaving them in the mode they were in."""
+    State.path = bpy.data.filepath
+    if tool == "open_file":
+        return open_file(**args)
+    windows = bpy.context.window_manager.windows
+    views = [(w, a) for w in windows for a in w.screen.areas if a.type == "VIEW_3D"]
+    where = {}
+    if views:
+        w, a = max(views, key=lambda v: v[1].width * v[1].height)
+        where = {"window": w, "area": a, "region": next(r for r in a.regions if r.type == "WINDOW")}
+    elif len(windows):
+        where = {"window": windows[0]}
+    with bpy.context.temp_override(**where):
+        ob = bpy.context.view_layer.objects.active
+        mode = ob.mode if ob else "OBJECT"
+        if mode != "OBJECT" and tool in ("look", "check", "compare", "inspect", "api", "textures"):
+            for o in bpy.context.objects_in_mode:
+                o.update_from_editmode()
+            return TOOLS[tool](**args)
+        name, count = ob.name if ob else "", len(State.steps)
+        if mode != "OBJECT":
+            bpy.ops.object.mode_set(mode="OBJECT")
+        try:
+            return TOOLS[tool](**args)
+        finally:
+            ob = bpy.context.view_layer.objects.get(name)
+            if mode != "OBJECT" and ob and ob.visible_get():
+                bpy.context.view_layer.objects.active = ob
+                bpy.ops.object.mode_set(mode=mode)
+                if len(State.steps) != count:
+                    # -- Undo in Edit Mode needs a step that starts there
+                    bpy.ops.ed.undo_push(message="Back to editing")
+            for w, a in views:
+                a.tag_redraw()
 
 
-def open_file(path):
-    not_live()
+def bridge():
+    return bpy.context.scene.blender_bridge
+
+
+def undo_on():
+    return bpy.context.preferences.edit.use_global_undo
+
+
+def window_back(number):
+    """Blender's own undo, until the scene is as it was before that step"""
+    while bridge().agent_step > number:
+        try:
+            if bpy.ops.ed.undo() != {"FINISHED"}:
+                return False
+        except RuntimeError:
+            return False
+    return True
+
+
+@contextmanager
+def window_step(label, keep=False):
+    """One step that undo, or the user's Ctrl+Z, takes back. An error takes it back at once."""
+    if not State.live:
+        yield
+        return
+    bpy.ops.ed.undo_push(message="Before agent")
+    number = bridge().agent_step
+    bridge().agent_step = number + 1
+    try:
+        yield
+    except BaseException:
+        bpy.ops.ed.undo_push(message=f"Agent: {label}")
+        State.back = not keep and window_back(number)
+        raise
+    if bpy.context.mode != "OBJECT":
+        bpy.ops.object.mode_set(mode="OBJECT")
+    bridge().agent_step = number + 1  # a script may have switched to another scene
+    bpy.ops.ed.undo_push(message=f"Agent: {label}")
+    State.steps.append((label, number, looks()))
+
+
+def looks():
+    """Enough about every object and material to notice that the user changed it"""
+    out = {n: (v, tuple(round(x, 4) for r in bpy.context.scene.objects[n].matrix_world for x in r)) for n, v in facts().items()}
+    for o in bpy.context.scene.objects:
+        if o.type == "MESH":
+            co = np.empty(len(o.data.vertices) * 3, dtype=np.float32)
+            o.data.vertices.foreach_get("co", co)
+            out[o.name] += (hash(co.tobytes()),)
+    for m in bpy.data.materials:
+        if m.node_tree:
+            out["material " + m.name] = tuple(repr(v[:] if hasattr(v, "__getitem__") and not isinstance(v, str) else v)
+                                              for n in m.node_tree.nodes for v in (getattr(i, "default_value", None) for i in n.inputs))
+    return out
+
+
+def window_undo(steps, overwrite):
+    # -- Steps the user already took back with Ctrl+Z
+    while State.steps and bridge().agent_step <= State.steps[-1][1]:
+        State.steps.pop()
+    if len(State.steps) < steps:
+        raise Fail(f"Only {len(State.steps)} of your steps can be undone here. Earlier changes are the user's")
+    now, then = looks(), State.steps[-1][2]
+    changed = sorted(n for n in now.keys() | then.keys() if now.get(n) != then.get(n))
+    if changed and not overwrite:
+        raise Fail(f"The user has changed this since: {', '.join(changed[:10])}. Undo would take that back too: ask them first, then pass overwrite=true")
+    label, number, _ = State.steps[-steps]
+    del State.steps[-steps:]
+    if not window_back(number):
+        raise Fail("Blender has no undo step that far back any more. " + scene_line())
+    return {"text": f"Back to before: {label}\n" + scene_line()}
+
+
+def user_view():
+    """The 3D view the user looks at"""
+    space = bpy.context.space_data if State.live else None
+    if not space or space.type != "VIEW_3D":
+        raise Fail("View 'user' needs session user, with a 3D view open")
+    return space
+
+
+# ---------------------------------------------------------------- files
+
+def open_file(path, overwrite=False):
+    if State.live and bpy.data.is_dirty and not overwrite:
+        raise Fail("The user's open file has unsaved changes. Save it first (session save), or pass overwrite=true if they agreed to lose them")
     path = os.path.abspath(os.path.expanduser(path))
     if not os.path.isfile(path):
         raise Fail(f"No such file: {path}")
     load(path)
     State.path = path
     State.checkpoints.clear()
+    State.steps.clear()
     return {"text": f"Opened {path}\n" + scene_line()}
 
 
@@ -226,10 +348,8 @@ def script_names():
 
 def run(code, timeout=60, check=True, keep_on_error=False, look=None, params=None, label=None):
     label = label or next((x.strip() for x in code.splitlines() if x.strip() and not x.strip().startswith(("import", "from"))), "script")[:70]
-    guarded = not State.live and State.save_seconds < 2
-    if State.live and bpy.context.mode == "OBJECT":
-        bpy.ops.ed.undo_push(message="Before agent script")
-    file = checkpoint(label) if guarded else None
+    guarded = undo_on() if State.live else State.save_seconds < 2
+    file = checkpoint(label) if guarded and not State.live else None
     before = facts()
     out = io.StringIO()
     env = script_names()
@@ -238,7 +358,7 @@ def run(code, timeout=60, check=True, keep_on_error=False, look=None, params=Non
     error = None
     try:
         source = compile(code, "<script>", "exec")
-        with Watchdog(timeout), redirect_stdout(out):
+        with window_step(label, keep_on_error), Watchdog(timeout), redirect_stdout(out):
             exec(source, env)
     except BaseException as e:
         error = explain(e, code, timeout)
@@ -247,11 +367,12 @@ def run(code, timeout=60, check=True, keep_on_error=False, look=None, params=Non
         printed = printed[:4000] + f"\n... ({len(printed) - 5500} characters cut) ...\n" + printed[-1500:]
     parts = [printed] if printed else []
     if error:
-        if keep_on_error or not guarded:
+        if keep_on_error or not guarded or State.live and not State.back:
             state = "Changes made before the error were kept."
         else:
-            State.checkpoints.pop()
-            load(file)
+            if not State.live:
+                State.checkpoints.pop()
+                load(file)
             state = "The scene was rolled back to before this script, so fix it and run all of it again."
         raise Fail("\n".join(parts + [error, state]))
     if bpy.context.mode != "OBJECT":
@@ -265,8 +386,8 @@ def run(code, timeout=60, check=True, keep_on_error=False, look=None, params=Non
         found = problems(sorted(touched), brief=True)
         if found:
             parts += ["Check:"] + found
-    if not guarded and not State.live:
-        parts.append(f"(No undo point: saving this scene takes {State.save_seconds:.1f} s)")
+    if not guarded:
+        parts.append("(No undo: it's off in the user's Blender preferences)" if State.live else f"(No undo point: saving this scene takes {State.save_seconds:.1f} s)")
     result = {"text": "\n".join(parts)}
     if look:
         seen = globals()["look"](**(look if isinstance(look, dict) else {}))
@@ -493,6 +614,17 @@ class Stage:
             setattr(self.cam.data, k, getattr(ob.data, k))
         self.cam.matrix_world = ob.matrix_world
 
+    def use_window(self, space):
+        r3, c = space.region_3d, self.cam.data
+        if r3.view_perspective == "CAMERA" and bpy.context.scene.camera:
+            return self.use_camera(bpy.context.scene.camera)
+        # -- A 3D view is a camera with a 72 mm sensor
+        c.lens, c.sensor_width, c.sensor_fit, c.clip_start, c.clip_end = space.lens, 72, "HORIZONTAL", space.clip_start, space.clip_end
+        self.cam.matrix_world = r3.view_matrix.inverted()
+        if r3.view_perspective == "ORTHO":
+            c.type, c.ortho_scale = "ORTHO", r3.view_distance * 72 / space.lens
+            self.cam.matrix_world = self.cam.matrix_world @ Matrix.Translation((0, 0, space.clip_end / 2))
+
     def shoot(self):
         path = os.path.join(TMP, "tile.png")
         self.sc.render.filepath = path
@@ -609,9 +741,11 @@ def look(target=None, views=None, shading="material", size=768, distance=None, f
                 if not cam:
                     raise Fail("The scene has no camera")
                 st.use_camera(cam)
+            elif v == "user":
+                st.use_window(user_view())
             else:
                 if isinstance(v, str) and v not in VIEWS:
-                    raise Fail(f"Unknown view {v!r}: use {', '.join(VIEWS)}, camera, or [x, y, z]")
+                    raise Fail(f"Unknown view {v!r}: use {', '.join(VIEWS)}, camera, user, or [x, y, z]")
                 st.aim(VIEWS[v] if isinstance(v, str) else v, center, r, distance, b if focus is None and radius is None else None)
             tiles.append(st.shoot())
     finally:
@@ -1099,6 +1233,13 @@ def import_file(path):
     if not State.live:
         checkpoint(label)
     before = facts()
+    with window_step(label):
+        read_file(path, ext)
+    bpy.context.view_layer.update()
+    return {"text": "\n".join(diff(before, facts()) or ["The file had nothing in it"])}
+
+
+def read_file(path, ext):
     if ext == ".blend":
         merge(path)
     else:
@@ -1110,8 +1251,6 @@ def import_file(path):
             ops[ext]()(filepath=path)
         except (RuntimeError, AttributeError) as e:
             raise Fail(f"Import failed: {e}")
-    bpy.context.view_layer.update()
-    return {"text": "\n".join(diff(before, facts()) or ["The file had nothing in it"])}
 
 
 def export(path, target=None, overwrite=False):
@@ -1160,6 +1299,9 @@ def inspect(target=None, details=False):
     if not target:
         sc = bpy.context.scene
         lines = [scene_line(), f"File: {State.path or 'not saved'}; frame {sc.frame_current} of {sc.frame_start}-{sc.frame_end}; engine {sc.render.engine}"]
+        if State.live:
+            active, chosen = bpy.context.view_layer.objects.active, [o.name for o in bpy.context.view_layer.objects if o.select_get()]
+            lines.append(f"The user is in {bpy.context.mode.replace('_', ' ').lower()} mode, active: {active.name if active else 'nothing'}, selected: {', '.join(chosen[:20]) or 'nothing'}")
         users = {}
         for o in sc.objects:
             if o.type == "MESH":
@@ -1300,7 +1442,8 @@ def merge_step(file):
     """merge as a step that undo takes back"""
     if not State.live:
         checkpoint("merge")
-    return merge(file)
+    with window_step("merge"):
+        return merge(file)
 
 
 TOOLS["merge"] = merge_step
@@ -1318,7 +1461,6 @@ TOOLS["save_shown"] = save_shown
 
 
 def load_state(file, label, path=None):
-    not_live()
     checkpoint(label)
     load(file)
     State.path = path or State.path

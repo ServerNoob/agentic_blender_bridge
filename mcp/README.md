@@ -1,6 +1,6 @@
 # Blender MCP server
 
-Gives an AI agent its own Blenders, without windows. One small program (Rust, one dependency) with everything inside: it needs Blender 4.2 or newer and nothing else. No account, API key or telemetry.
+Gives an AI agent its own Blenders, without windows, or lets it work in the Blender you have open. One small program (Rust, one dependency) with everything inside: it needs Blender 4.2 or newer and nothing else. No account, API key or telemetry.
 
 ## Tools
 
@@ -35,9 +35,21 @@ On Windows the file is `blender-roblox-mcp.exe`. Run it with `doctor` to check t
 
 - Scripts have the same access to your computer as Blender itself, as in other Blender MCPs.
 - Blender starts at the first tool call and quits when the chat ends. Unsaved work is kept in `~/.blender_bridge/recovered`.
-- Your own Blender window is left alone, unless the agent is told to use session `user`. That needs the [MCP for Blender](https://github.com/ahujasid/mcp-for-blender) add-on running in it.
+- Your own Blender window is left alone, unless the agent is told to use session `user`; see below.
 - With the BlenderBridge add-on installed, session `main` and any made with `studio=true` can be previewed live in Roblox Studio.
 - Only `textures` and `bl.texture` use the internet, to reach Poly Haven.
+
+## Working in your open Blender
+
+Ask the agent to use your open Blender. It then passes `session=user`, and every tool works there. All it needs is the BlenderBridge add-on (1.5 or newer), not another Blender MCP.
+
+- Each step of the agent is one step in Blender's undo history, so Ctrl+Z takes it back. A script that fails is taken back at once.
+- The agent can't undo your own changes, or open a file over unsaved ones, unless it says you agreed.
+- It sees what you have selected, your mode and your view, puts you back in the mode you were in, and waits while you drag, paint or render.
+- `variants` and `tune` search in separate Blenders, so your window stays usable meanwhile.
+- With several windows open, `session list` names each one.
+
+Only programs of your own user on this computer can connect: the add-on puts a new random key in `~/.blender_bridge/windows` each time Blender starts, and nothing gets in without it. To switch this off, clear **Let Agents Work in This Window** in the add-on's preferences.
 
 ## Build and test
 
@@ -48,5 +60,7 @@ cargo build --release
 ```bash
 python3 tests/e2e.py target/release/blender-roblox-mcp --online
 ```
+
+The group `window` tests an open window and opens one for a few seconds, with its own settings. Add `--addon ../blender_bridge.zip` to run it.
 
 `build.sh` makes the files in `programs` on a Mac. `src` is the server; `blender` is the Python that runs inside Blender and is built into the program.

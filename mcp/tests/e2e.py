@@ -1,4 +1,6 @@
-"""Drives the real server and real Blenders. python3 tests/e2e.py path/to/blender-roblox-mcp [group ...] [--pictures folder] [--online]"""
+"""Drives the real server and real Blenders. python3 tests/e2e.py path/to/blender-roblox-mcp [group ...] [--pictures folder] [--online]
+
+The group window opens a real Blender window for a moment, with its own settings; it needs --addon path/to/blender_bridge.zip"""
 
 import base64
 import glob
@@ -6,6 +8,7 @@ import json
 import os
 import queue
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -15,6 +18,7 @@ import time
 ARGS = sys.argv[1:]
 ONLINE = "--online" in ARGS
 PICTURES = ARGS[ARGS.index("--pictures") + 1] if "--pictures" in ARGS else None
+ADDON = os.path.abspath(ARGS[ARGS.index("--addon") + 1]) if "--addon" in ARGS else None
 SERVER = os.path.abspath(ARGS[0])
 TMP = tempfile.mkdtemp(prefix="bmcp e2e ")  # the space is on purpose
 # -- Its own home, so recovery files don't land in the real one
@@ -260,7 +264,199 @@ assert (px[:,0]-px[:,2]>0.15).mean()>0.2 and ((px.max(1)-px.min(1)<0.1)&(px.max(
         m.bad("run", "search with the textures tool", code="bl.texture('no_such_thing_here')")
 
 
-GROUPS = {f.__name__: f for f in (basics, cancel, crash, sessions, files, matching, two_views, finishing)}
+# -- Plays the user: runs what the test writes to a file, as if they had done it by hand
+USER = """
+import bpy, os, sys, traceback
+bpy.context.preferences.view.show_splash = False
+def look():
+    p = os.path.join(os.path.expanduser('~'), f'user{os.getpid()}.py')
+    if os.path.exists(p):
+        code = open(p).read()
+        os.remove(p)
+        out = 'ok'
+        try:
+            w = bpy.context.window_manager.windows[0]
+            a = next(a for a in w.screen.areas if a.type == 'VIEW_3D')
+            env = {'bpy': bpy, 'link': next(m for n, m in sys.modules.items() if n.endswith('blender_bridge.link')), 'out': 'ok'}
+            with bpy.context.temp_override(window=w, area=a, region=next(r for r in a.regions if r.type == 'WINDOW')):
+                exec(code, env)
+            out = str(env['out'])
+        except Exception:
+            out = traceback.format_exc()
+        open(p + '.tmp', 'w').write(out)
+        os.replace(p + '.tmp', p + '.done')
+    return 0.05
+bpy.app.timers.register(look, persistent=True)
+"""
+
+
+FIRST = None
+
+
+def user(code):
+    """In the first window"""
+    p = os.path.join(TMP, f"user{FIRST.pid}.py")
+    open(p + ".new", "w").write(code)
+    os.replace(p + ".new", p)
+    end = time.time() + 30
+    while not os.path.exists(p + ".done"):
+        assert time.time() < end, "the test's user didn't answer"
+        time.sleep(0.02)
+    out = open(p + ".done").read()
+    os.remove(p + ".done")
+    assert "Traceback" not in out, out
+    return out
+
+
+def open_window(exe, env):
+    script = os.path.join(TMP, "play_user.py")
+    open(script, "w").write(USER)
+    p = subprocess.Popen([exe, "--enable-event-simulate", "--no-window-focus", "--window-geometry", "80", "80", "1100", "750", "-P", script], env=env, stdout=open(os.path.join(TMP, f"window{time.time()}.log"), "w"), stderr=subprocess.STDOUT)
+    end = time.time() + 40
+    while not os.path.exists(os.path.join(TMP, ".blender_bridge", "windows", f"{p.pid}.json")):
+        if time.time() > end or p.poll() is not None:
+            p.kill()
+            raise AssertionError("the window didn't open its door")
+        time.sleep(0.05)
+    return p
+
+
+def window(m):
+    if not ADDON:
+        return print("    skipped: no --addon")
+    m.bad("inspect", "No open Blender window found", session="user")
+    exe = next(x.split(": ", 1)[1] for x in subprocess.run([SERVER, "doctor"], capture_output=True, text=True, env=ENV).stdout.splitlines() if x.startswith("Blender: "))
+    env = {**ENV, "BLENDER_USER_RESOURCES": os.path.join(TMP, "blender settings")}
+    # -- Blender ignores a settings folder that doesn't exist and uses the real one, so make sure before anything is saved
+    os.makedirs(os.path.join(env["BLENDER_USER_RESOURCES"], "config"))
+    where = subprocess.run([exe, "-b", "--factory-startup", "--python-expr", "import bpy; print('SETTINGS', ascii(bpy.utils.user_resource('CONFIG')))"], env=env, capture_output=True, text=True).stdout
+    assert os.path.basename(TMP) in where.split("SETTINGS", 1)[1].splitlines()[0], "Blender would use the real settings"
+    done = subprocess.run([exe, "--command", "extension", "install-file", "-r", "user_default", "-e", ADDON], env=env, check=True, capture_output=True, text=True)
+    assert "not loaded" not in done.stdout, done.stdout
+    global FIRST
+    w = FIRST = open_window(exe, env)
+    others = [w]
+    try:
+        u = {"session": "user"}
+        door = json.load(open(os.path.join(TMP, ".blender_bridge", "windows", f"{w.pid}.json")))
+        if os.name != "nt":
+            assert os.stat(os.path.join(TMP, ".blender_bridge", "windows", f"{w.pid}.json")).st_mode & 0o77 == 0, "only the user may read the key"
+        for first in (b"POST / HTTP/1.1\r\n\r\n", b'{"key":"wrong","python":"/"}\n', b"[]\n"):
+            with socket.create_connection(("127.0.0.1", door["port"]), 5) as s:
+                s.sendall(first)
+                try:
+                    assert s.recv(100) == b"", "no key, no answer"
+                except ConnectionError:
+                    pass
+        os.remove(os.path.join(TMP, ".blender_bridge", "windows", f"{w.pid}.json"))
+        time.sleep(1.5)  # the add-on puts it back
+        stale = os.path.join(TMP, ".blender_bridge", "windows", "1.json")
+        json.dump({"v": 1, "pid": 1, "port": 1, "key": "x", "file": ""}, open(stale, "w"))
+        m.ok("session", f"Open window: user:{w.pid}", action="list")
+        assert not os.path.exists(stale)
+        m.ok("inspect", "Cube", "object mode, active: Cube, selected: Cube", **u)
+        # -- A step, the user's own work, a failed step, undo
+        m.ok("run", "+ Post", "Check:", code="bl.box('Post',(1,1,4),(4,0,0))\nbl.box('Float',(1,1,1),(4,0,9))", look={"size": 256}, **u)
+        assert m.pics
+        assert user("out = link.runtime.server.info['session']") == "user", "Studio finds this window by that name"
+        m.bad("run", "rolled back", code="import bl\nbl.box('Half',(1,1,1))\nbpy.data.objects.remove(bpy.data.objects['Cube'])\n1/0", **u)
+        assert "Half" not in m.ok("inspect", "Cube", "Post", **u)
+        user("bpy.ops.object.select_all(action='DESELECT'); bpy.ops.ed.undo_push(message='Select')")
+        m.ok("session", "Back to before", action="undo", **u)  # selecting something isn't a change
+        assert "Post" not in m.ok("inspect", "Cube", **u)
+        m.ok("run", code="bl.box('Post',(1,1,4),(4,0,0))", **u)
+        user("bpy.data.objects['Cube'].location.x = -3; bpy.ops.ed.undo_push(message='Move')")
+        m.bad("session", "user has changed this since: Cube", action="undo", **u)
+        user("bpy.ops.ed.undo(); bpy.ops.ed.undo()")
+        assert "Post" not in m.ok("inspect", "Cube", **u), "Ctrl+Z must take an agent step back"
+        m.bad("session", "Only 0", action="undo", **u)
+        m.bad("run", "Stopped after 1 s", "rolled back", code="bl.box('Loop',(1,1,1))\nwhile True: pass", timeout=1, **u)
+        n, _ = m.post("tools/call", {"name": "run", "arguments": {"code": "bl.box('Gone',(1,1,1))\nwhile True: pass", **u}})
+        time.sleep(1)
+        m.send({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": n}})
+        assert "Gone" not in m.ok("inspect", "Cube", **u)
+        # -- Edit Mode is left alone
+        user("bpy.context.view_layer.objects.active = bpy.data.objects['Cube']; bpy.data.objects['Cube'].select_set(True); bpy.ops.object.mode_set(mode='EDIT'); bpy.ops.ed.undo_push(message='Edit')\n"
+             "bpy.ops.mesh.select_all(action='SELECT'); bpy.ops.transform.resize(value=(2,1,1)); bpy.ops.ed.undo_push(message='Resize')")
+        m.ok("inspect", "Cube: mesh size (4, 2, 2)", "edit mesh mode", **u)
+        m.ok("look", size=256, views=["user", "three_quarter"], **u)
+        m.ok("run", code="bl.box('Post',(1,1,4),(4,0,0))", **u)
+        assert user("out = bpy.context.mode") == "EDIT_MESH"
+        user("bpy.ops.mesh.select_all(action='SELECT'); bpy.ops.transform.resize(value=(1,2,1)); bpy.ops.ed.undo_push(message='Resize')")
+        m.bad("session", "changed this since: Cube", action="undo", **u)
+        user("bpy.ops.ed.undo()")
+        m.ok("inspect", "Cube: mesh size (4, 2, 2)", "Post", **u)
+        m.ok("session", "Back to before", action="undo", **u)
+        assert "Post" not in m.ok("inspect", "Cube: mesh size (4, 2, 2)", **u)
+        user("bpy.ops.object.mode_set(mode='OBJECT'); bpy.ops.ed.undo_push(message='Object Mode')")
+        # -- Nothing happens while the user drags
+        user("bpy.ops.transform.translate('INVOKE_DEFAULT')")
+        if "TRANSFORM" in user("out = [o.bl_idname for o in bpy.context.window.modal_operators]"):
+            user("link.WAIT_FOR_USER = 3")
+            m.bad("run", "The user is busy in Blender", code="bl.box('Never',(1,1,1))", **u)
+            print("      (waited while dragging)")
+            user("for v in ('PRESS', 'RELEASE'): bpy.context.window.event_simulate(type='ESC', value=v)")
+            time.sleep(0.3)
+            assert "TRANSFORM" not in user("out = [o.bl_idname for o in bpy.context.window.modal_operators]")
+        else:
+            raise AssertionError("couldn't start dragging")
+        # -- Files, other sessions and the tools that use more Blenders
+        blend = os.path.join(TMP, "user's file.blend")
+        m.bad("session", "pass path", action="save", **u)
+        m.ok("session", action="save", path=blend, **u)
+        m.ok("run", code="bl.box('Crate',(2,2,2),(0,8,0),mat=bl.material('Red','#aa3333'))", **u)
+        m.bad("session", "unsaved changes", action="open", path=blend, **u)
+        m.ok("session", "Exported 1", action="export", path=os.path.join(TMP, "crate.glb"), target="Crate", **u)
+        m.ok("session", "+ ", action="import", path=os.path.join(TMP, "crate.glb"), **u)
+        m.ok("session", action="undo", **u)
+        m.ok("run", code="bl.box('Part',(1,1,1))")
+        m.ok("session", "Added 1", action="merge", source="main", **u)
+        m.ok("session", "Added", action="merge", source="user")
+        m.ok("session", action="undo", **u)
+        m.ok("check", target="Crate", **u)
+        m.ok("api", "offset", query="mesh.bevel", **u)
+        m.ok("variants", "[2]", scripts=["bl.box('A',(1,1,1),(9,0,0))", "bl.box('B',(1,1,3),(9,0,0))"], **u)
+        m.ok("session", "+ B", action="adopt", number=2, **u)
+        m.ok("session", action="undo", **u)
+        m.ok("tune", "Applied", script="bl.box('T',(P['a'],1,1),(5,0,0)); score=-(P['a']-2)**2", params={"a": [0.5, 5]}, seconds=3, **u)
+        m.ok("inspect", "T: mesh size (2", "Crate", **u)
+        m.ok("session", "Opened", action="open", path=blend, overwrite=True, **u)
+        assert "Crate" not in m.ok("inspect", "Cube", "user's file.blend", **u)
+        m.ok("run", "+ After", code="bl.box('After',(1,1,1))", **u)
+        m.ok("session", "Back to before", action="undo", **u)
+        m.ok("inspect", "user's file.blend", **u)
+        m.bad("session", "can't be restarted", action="restart", **u)
+        m.bad("session", "already sees", action="show", **u)
+        # -- A second window, and a second chat in the same one
+        others.append(open_window(exe, env))
+        m.ok("run", "+ Other", code="bl.box('Other',(1,1,1))", session=f"user:{others[1].pid}")
+        assert "Other" not in m.ok("inspect", **u)
+        m2 = Client()
+        m2.bad("inspect", "Several Blender windows", f"user:{w.pid}", "user's file.blend", **u)
+        m2.ok("run", "+ Two", code="bl.box('Two',(1,1,1))", session=f"user:{w.pid}")
+        m2.ok("inspect", "user's file.blend", session=f"user:{w.pid}")
+        m2.close()
+        m.ok("run", "+ Three", code="bl.box('Three',(1,1,1),(3,0,0))", **u)
+        m.ok("inspect", "user's file.blend", **u)
+        t = time.time()
+        for _ in range(20):
+            m.ask("tools/call", {"name": "api", "arguments": {"query": "mesh.bevel", **u}})
+        print(f"      a small call: {(time.time() - t) * 50:.0f} ms")
+        # -- The user switches it off, then closes Blender
+        user("import addon_utils; ap = next(a.preferences for a in bpy.context.preferences.addons if a.module.endswith('blender_bridge')); ap.agents = False")
+        m.bad("inspect", session="user:" + str(w.pid))
+        user_off = os.path.exists(os.path.join(TMP, ".blender_bridge", "windows", f"{w.pid}.json"))
+        assert not user_off and w.poll() is None
+        m.ok("session", "Disconnected", action="close", session=f"user:{others[1].pid}")
+        assert others[1].poll() is None
+    finally:
+        for p in others:
+            p.kill()
+            p.wait()
+    m.bad("inspect", "No open Blender window found", session="user:" + str(others[-1].pid))
+
+
+GROUPS = {f.__name__: f for f in (basics, cancel, crash, sessions, files, matching, two_views, finishing, window)}
 failed = []
 for GROUP, test in GROUPS.items():
     if any(a in GROUPS for a in ARGS) and GROUP not in ARGS:

@@ -33,7 +33,7 @@ This installs the Blender MCP server (Mac and Windows) and the agent skill. It d
 | File | What it is |
 |---|---|
 | `BlenderBridge.rbxmx` | Roblox Studio plugin (v2.3-agent) |
-| `blender_bridge.zip` | Blender add-on / extension (v1.4.0) |
+| `blender_bridge.zip` | Blender add-on / extension (v1.5.0) |
 | `programs/`, `mcp/` | The Blender MCP server: programs for Mac and Windows, and their source |
 | `skills/blender-roblox-bridge/SKILL.md` | Optional: instructions an AI agent loads to use the bridge |
 | `.claude-plugin/` | Makes this repo a Claude plugin marketplace. Raise `version` in `plugin.json` with every release, or installed copies won't update |
@@ -118,7 +118,7 @@ Uploads can go to your own account or to a group you belong to.
 
 The bridge is designed to be driven end to end by an agent with two MCP servers:
 
-- a **Blender MCP** to build and edit the scene: the one [included here](mcp/README.md), or [MCP for Blender](https://github.com/ahujasid/mcp-for-blender) to work in your own Blender window
+- a **Blender MCP** to build and edit the scene: the one [included here](mcp/README.md), which works in the background or in the Blender window you have open
 - the **Roblox Studio MCP** (`execute_luau`) to drive the plugin
 
 ### Studio API
@@ -192,6 +192,7 @@ bb.set_asset_id("Crate", "123456")             # make the next upload version th
 - **Local network** mode requires an access token from every other computer. Copy it from the add-on's preferences, then set it in Studio's command bar: `game.CoreGui.BlenderBridgeAgent.Call:Invoke("settings", { set = { host = "192.168.1.20", token = "..." } })`. Traffic isn't encrypted, so only use this on a network you trust.
 - Other programs running on this computer can connect without a token.
 - The Blender MCP server runs the agent's Python with the same access to your computer as Blender itself. It opens no network port of its own.
+- So that agents can work in your open Blender, the add-on also opens a second port that only this computer can reach. It needs a random key, kept in a file only your user can read. Clear **Let Agents Work in This Window** in the add-on's preferences to turn it off.
 
 ---
 

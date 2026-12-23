@@ -1,11 +1,13 @@
-//! One Blender: a windowless process of ours, or the window the user has open.
+//! One Blender: a windowless process of ours, or a window the user has open.
 
 use crate::util::*;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{Shutdown, TcpStream};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, Command, Stdio};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, RecvTimeoutError, Sender};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -99,22 +101,61 @@ struct Shared {
     start: Mutex<Start>,
     started: Condvar,
     waiting: Mutex<HashMap<u64, Sender<Value>>>,
+    /// False once Blender has gone
+    open: AtomicBool,
 }
 
 pub struct Blender {
     pub name: String,
     pub clean: bool,
-    own: Option<Own>,
+    to: To,
+    /// Where requests are written
+    input: Mutex<Option<Box<dyn Write + Send>>>,
+    shared: Arc<Shared>,
+    path: Mutex<String>,
     busy: Mutex<bool>,
     free: Condvar,
 }
 
-struct Own {
-    child: Mutex<Child>,
-    stdin: Mutex<Option<ChildStdin>>,
-    shared: Arc<Shared>,
-    log: PathBuf,
-    path: Mutex<String>,
+enum To {
+    Process { child: Mutex<Child>, log: PathBuf },
+    /// The user's window, through the BlenderBridge add-on
+    Window(TcpStream),
+}
+
+/// A Blender window the add-on told us about, in a file only this user can read
+pub struct Window {
+    pub pid: u64,
+    port: u16,
+    key: String,
+    pub file: String,
+}
+
+impl Window {
+    pub fn label(&self) -> String {
+        format!("user:{} ({})", self.pid, if self.file.is_empty() { "not saved yet" } else { &self.file })
+    }
+}
+
+/// Every window that answers, with its connection
+pub fn windows() -> Vec<(Window, TcpStream)> {
+    let files = std::fs::read_dir(home().join("windows")).into_iter().flatten().flatten().map(|f| f.path());
+    let mut all: Vec<_> = files.filter(|p| p.extension().is_some_and(|e| e == "json")).filter_map(|p| {
+        let v: Value = serde_json::from_slice(&std::fs::read(&p).ok()?).ok()?;
+        let w = Window { pid: v["pid"].as_u64()?, port: v["port"].as_u64()?.try_into().ok()?, key: v["key"].as_str()?.into(), file: v["file"].as_str()?.into() };
+        match TcpStream::connect_timeout(&([127, 0, 0, 1], w.port).into(), Duration::from_secs(3)) {
+            Ok(c) => Some((w, c)),
+            Err(e) => {
+                // -- Refused: left behind by a Blender that crashed. A busy one is only slow
+                if e.kind() == std::io::ErrorKind::ConnectionRefused {
+                    let _ = std::fs::remove_file(&p);
+                }
+                None
+            }
+        }
+    }).collect();
+    all.sort_by_key(|w| w.0.pid);
+    all
 }
 
 /// Holds a Blender for one request
@@ -145,25 +186,50 @@ impl Blender {
         cmd.env("PYTHONDONTWRITEBYTECODE", "1");
         cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(std::fs::File::create(&log)?);
         let mut child = quiet(&mut cmd).spawn().map_err(|e| Fail::Say(format!("Can't start Blender: {e}")))?;
-        let shared = Arc::new(Shared { start: Mutex::new(Start::Waiting), started: Condvar::new(), waiting: Mutex::default() });
-        let (stdin, stdout) = (child.stdin.take(), child.stdout.take().unwrap());
-        let s = shared.clone();
-        std::thread::spawn(move || listen(BufReader::new(stdout), &s));
-        let own = Own { child: Mutex::new(child), stdin: Mutex::new(stdin), shared, log, path: Mutex::default() };
-        Ok(Blender { name: name.into(), clean, own: Some(own), busy: Mutex::new(false), free: Condvar::new() })
+        let (stdin, stdout) = (child.stdin.take().unwrap(), child.stdout.take().unwrap());
+        Ok(Self::on(name, clean, To::Process { child: Mutex::new(child), log }, Box::new(stdin), stdout))
     }
 
-    /// The Blender window the user has open, reached through the usual Blender MCP add-on
-    pub fn live() -> Self {
-        Blender { name: "user".into(), clean: false, own: None, busy: Mutex::new(false), free: Condvar::new() }
+    fn on(name: &str, clean: bool, to: To, input: Box<dyn Write + Send>, output: impl Read + Send + 'static) -> Self {
+        let shared = Arc::new(Shared { start: Mutex::new(Start::Waiting), started: Condvar::new(), waiting: Mutex::default(), open: AtomicBool::new(true) });
+        let s = shared.clone();
+        std::thread::spawn(move || listen(BufReader::new(output), &s));
+        Blender { name: name.into(), clean, to, input: Mutex::new(Some(input)), shared, path: Mutex::default(), busy: Mutex::new(false), free: Condvar::new() }
+    }
+
+    /// A window the user has open. The name is "user", or "user:" and its process id when there are several
+    pub fn window(name: &str) -> Res<Self> {
+        let mut found = windows();
+        if let Some(pid) = name.strip_prefix("user:") {
+            found.retain(|w| w.0.pid.to_string() == pid);
+        }
+        if found.len() > 1 {
+            return say(format!("Several Blender windows are open. Pass one of these as session: {}", found.iter().map(|w| w.0.label()).collect::<Vec<_>>().join(", ")));
+        }
+        let Some((w, mut c)) = found.pop() else {
+            return say("No open Blender window found. The user needs Blender open with the BlenderBridge add-on 1.5 or newer, and 'Let Agents Work in This Window' on in its preferences. \
+                        To put a model from another session in a window, use session show");
+        };
+        let _ = c.set_nodelay(true);
+        let hello = json!({"key": w.key, "name": name, "python": scripts()?});
+        c.write_all(format!("{hello}\n").as_bytes())?;
+        Ok(Self::on(name, false, To::Window(c.try_clone()?), Box::new(c.try_clone()?), c))
     }
 
     pub fn is_live(&self) -> bool {
-        self.own.is_none()
+        matches!(self.to, To::Window(_))
     }
 
     pub fn alive(&self) -> bool {
-        self.own.as_ref().map_or(true, |o| matches!(o.child.lock().unwrap().try_wait(), Ok(None)))
+        // -- A crashing process stops talking a moment before it's gone
+        self.shared.open.load(Ordering::Relaxed) && self.running()
+    }
+
+    fn running(&self) -> bool {
+        match &self.to {
+            To::Process { child, .. } => matches!(child.lock().unwrap().try_wait(), Ok(None)),
+            To::Window(_) => true,
+        }
     }
 
     pub fn is_busy(&self) -> bool {
@@ -172,48 +238,43 @@ impl Blender {
 
     /// What Blender said when it was ready: version, studioPort, tmp, recover
     pub fn hello(&self) -> Value {
-        match self.own.as_ref().map(|o| o.shared.start.lock().unwrap()) {
-            Some(s) => if let Start::Ready(v) = &*s { v.clone() } else { Value::Null },
-            None => Value::Null,
-        }
+        if let Start::Ready(v) = &*self.shared.start.lock().unwrap() { v.clone() } else { Value::Null }
     }
 
     pub fn path(&self) -> String {
-        self.own.as_ref().map(|o| o.path.lock().unwrap().clone()).unwrap_or_default()
+        self.path.lock().unwrap().clone()
     }
 
     pub fn tail(&self) -> String {
-        let Some(o) = &self.own else { return String::new() };
-        let text = String::from_utf8_lossy(&std::fs::read(&o.log).unwrap_or_default()).into_owned();
+        let To::Process { log, .. } = &self.to else { return String::new() };
+        let text = String::from_utf8_lossy(&std::fs::read(log).unwrap_or_default()).into_owned();
         let lines: Vec<&str> = text.lines().filter(|l| !l.contains("Saved") && !l.starts_with("Info: ")).collect();
         lines[lines.len().saturating_sub(8)..].join("\n")
     }
 
     pub fn call(&self, ctx: &Ctx, tool: &str, args: Value, seconds: f64) -> Res<Value> {
         let limit = Duration::from_secs_f64(seconds.clamp(1.0, 7200.0));
-        if let Some(o) = &self.own {
-            let start = o.shared.start.lock().unwrap();
-            let (start, late) = o.shared.started.wait_timeout_while(start, Duration::from_secs(120), |s| matches!(s, Start::Waiting)).unwrap();
-            if late.timed_out() {
-                return say("Blender is taking over two minutes to start. Try again, or use session restart");
-            }
-            if matches!(*start, Start::Dead) {
-                return say(format!("Blender quit while starting:\n{}", self.tail()));
+        {
+            let start = self.shared.start.lock().unwrap();
+            let (start, late) = self.shared.started.wait_timeout_while(start, Duration::from_secs(if self.is_live() { 30 } else { 120 }), |s| matches!(s, Start::Waiting)).unwrap();
+            match (&*start, self.is_live()) {
+                (Start::Dead, true) => return say("The user's Blender refused the connection or closed. Try again"),
+                (Start::Dead, false) => return say(format!("Blender quit while starting:\n{}", self.tail())),
+                (_, true) if late.timed_out() => return say("The user's Blender is open but doesn't answer: it's busy. Try again in a moment"),
+                (_, false) if late.timed_out() => return say("Blender is taking over two minutes to start. Try again, or use session restart"),
+                _ => {}
             }
         }
         let _turn = {
             let busy = self.busy.lock().unwrap();
             let (mut busy, late) = self.free.wait_timeout_while(busy, limit, |b| *b).unwrap();
             if late.timed_out() {
-                return say(format!("Blender '{}' is still busy with an earlier request. Wait, or use session restart", self.name));
+                return say(format!("Blender '{}' is still busy with an earlier request. Wait{}", self.name, self.or_restart()));
             }
             *busy = true;
             Turn(self)
         };
-        let out = match &self.own {
-            Some(o) => o.ask(ctx, tool, args, limit)?,
-            None => ask_live(tool, args, limit)?,
-        };
+        let out = self.ask(ctx, tool, args, limit)?;
         match out.get("error").and_then(Value::as_str) {
             Some(e) => say(e),
             None => Ok(out),
@@ -227,25 +288,35 @@ impl Blender {
     }
 
     pub fn kill(&self) {
-        if let Some(o) = &self.own {
-            let mut c = o.child.lock().unwrap();
+        if let To::Process { child, .. } = &self.to {
+            let mut c = child.lock().unwrap();
             let _ = c.kill();
             let _ = c.wait();
         }
     }
 
-    /// Asks it to save unsaved work and quit. Returns the recovery file, if it made one
+    /// Asks it to save unsaved work and quit. Returns the recovery file, if it made one. The user's window just stays open
     pub fn close(&self) -> Option<String> {
-        let o = self.own.as_ref()?;
+        let log = match &self.to {
+            To::Process { log, .. } => log,
+            To::Window(c) => {
+                let _ = c.shutdown(Shutdown::Both);
+                return None;
+            }
+        };
         let recover = self.hello()["recover"].as_str().map(String::from);
-        o.stdin.lock().unwrap().take();
+        self.input.lock().unwrap().take();
         let t = Instant::now();
-        while self.alive() && t.elapsed() < Duration::from_secs(20) {
+        while self.running() && t.elapsed() < Duration::from_secs(20) {
             std::thread::sleep(Duration::from_millis(10));
         }
         self.kill();
-        let _ = std::fs::remove_file(&o.log);
+        let _ = std::fs::remove_file(log);
         recover.filter(|p| Path::new(p).exists())
+    }
+
+    fn or_restart(&self) -> &'static str {
+        if self.is_live() { " for it" } else { ", or use session restart to go back to the last undo point" }
     }
 }
 
@@ -264,6 +335,7 @@ fn listen(mut from: impl BufRead, s: &Shared) {
         }
         line.clear();
     }
+    s.open.store(false, Ordering::Relaxed);
     let mut start = s.start.lock().unwrap();
     if matches!(*start, Start::Waiting) {
         *start = Start::Dead;
@@ -274,11 +346,11 @@ fn listen(mut from: impl BufRead, s: &Shared) {
     s.waiting.lock().unwrap().clear();
 }
 
-impl Own {
+impl Blender {
     fn send(&self, v: &Value) -> bool {
         let mut line = v.to_string().into_bytes();
         line.push(b'\n');
-        self.stdin.lock().unwrap().as_mut().is_some_and(|i| i.write_all(&line).and_then(|_| i.flush()).is_ok())
+        self.input.lock().unwrap().as_mut().is_some_and(|i| i.write_all(&line).and_then(|_| i.flush()).is_ok())
     }
 
     fn ask(&self, ctx: &Ctx, tool: &str, args: Value, limit: Duration) -> Res<Value> {
@@ -308,7 +380,7 @@ impl Own {
             }
             if start.elapsed() > limit || stopping.is_some_and(|t| t.elapsed() > Duration::from_secs(10)) {
                 self.shared.waiting.lock().unwrap().remove(&id);
-                return say(format!("No answer after {} s: a single Blender operation is taking very long. Call again to wait for it, or use session restart to go back to the last undo point", start.elapsed().as_secs()));
+                return say(format!("No answer after {} s: a single Blender operation is taking very long. Call again to wait{}", start.elapsed().as_secs(), self.or_restart()));
             }
             let s = start.elapsed().as_secs() / 5;
             if s > told {
@@ -316,38 +388,5 @@ impl Own {
                 ctx.progress(&format!("Blender is working ({tool})"));
             }
         }
-    }
-}
-
-fn ask_live(tool: &str, args: Value, limit: Duration) -> Res<Value> {
-    let quoted = |s: &str| Value::String(s.into()).to_string(); // a JSON string is also a valid Python one
-    let dir = scripts()?.to_string_lossy().into_owned();
-    // -- Another version of these modules may still be loaded from an earlier chat
-    let code = format!(
-        "import sys, json\nd = {dir}\nif getattr(sys.modules.get('bmcp_tools'), 'HERE', d) != d:\n    sys.modules.pop('bmcp_tools', None)\n    sys.modules.pop('bl', None)\n\
-         sys.path.insert(0, d)\ntry:\n    import bmcp_tools as t\nfinally:\n    sys.path.pop(0)\nt.State.live = True\nt.State.path = bpy.data.filepath\n\
-         try:\n    r = t.TOOLS[{tool}](**json.loads({args})) or {{}}\nexcept t.Fail as e:\n    r = {{'error': str(e)}}\nprint('BMCP' + json.dumps(r))",
-        dir = quoted(&dir), tool = quoted(tool), args = quoted(&args.to_string()));
-    let gone = || Fail::Say("Can't reach the user's Blender. It needs to be open with the MCP for Blender add-on running".into());
-    let mut c = std::net::TcpStream::connect_timeout(&([127, 0, 0, 1], 9876).into(), Duration::from_secs(3)).map_err(|_| gone())?;
-    c.set_read_timeout(Some(limit))?;
-    c.write_all(json!({"type": "execute_code", "params": {"code": code}}).to_string().as_bytes())?;
-    let (mut data, mut part) = (Vec::new(), vec![0; 1 << 16]);
-    let got: Value = loop {
-        let n = c.read(&mut part).map_err(|_| Fail::Say(format!("The user's Blender didn't answer in {} s", limit.as_secs())))?;
-        if n == 0 {
-            return say("The user's Blender closed the connection");
-        }
-        data.extend_from_slice(&part[..n]);
-        if data.last() == Some(&b'}') || data.ends_with(b"\n") {
-            if let Ok(v) = serde_json::from_slice(&data) {
-                break v;
-            }
-        }
-    };
-    let text = got["result"]["result"].as_str().unwrap_or_default();
-    match text.split_once("BMCP{").and_then(|(_, r)| serde_json::from_str(format!("{{{r}").trim()).ok()) {
-        Some(v) => Ok(v),
-        None => say(format!("The user's Blender returned an error: {}", got.to_string().chars().take(800).collect::<String>())),
     }
 }
