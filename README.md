@@ -139,7 +139,7 @@ print(api.Call:Invoke("connect", { timeout = 45 }))  -- connect and wait for the
 | `waitSynced { timeout }` | Wait until Blender confirms every change was sent and Studio has built it (`verify` does this too) |
 | `verify { object }` | One call after each edit: waits for the sync, lists only what failed to arrive, and frames the object for a screenshot |
 | `objects { filter }` | Objects in the preview: built/pending, triangle count, saved `assetId`, rig and animations, Studio instance path |
-| `groups` | What an upload would publish, and which existing asset each one would update |
+| `groups` | What an upload would publish, how many assets that makes (`creates`), and which existing asset each one would update |
 | `account` | The signed-in user and their groups |
 | `upload { ... }` | Start an upload job (see below) |
 | `job { id, wait }` / `jobs` / `cancel` | Check, wait for or cancel upload jobs |

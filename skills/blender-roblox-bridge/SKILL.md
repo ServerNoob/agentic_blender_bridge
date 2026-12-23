@@ -18,7 +18,7 @@ Scripts have `bpy` and the add-on's helpers, `bb`. Needs add-on 1.5+ and plugin 
 2. **Block out** all of it in one `run` with the `bl` helpers, and pass `look`. Read what `run` reports: it measures gaps and flicker that pictures hide.
 3. **Match the reference.** Save the user's picture to a file; it needs a plain or transparent background. `compare` scores the outline. To get proportions right, write the script with numbers from `P` (`P['width']`) and let `tune` search their ranges. Give it a front and a side picture when you have both: one picture can't show depth. `tune` only sees outlines, so place inner details yourself.
 4. **Unsure of the design?** `variants` shows several scripts side by side; `session adopt` takes one.
-5. **Finish:** `bl.join`, `bl.smooth`, `bl.pivot`, `bl.bake` to one material, then `check` until it's clean.
+5. **Finish:** `bl.join`, `bl.smooth`, `bl.pivot`, `bl.bake` to one material, then `check` until it's clean. It tests contact on up to 300 separate pieces at once, so check a bigger kit a few objects at a time.
 6. **Save** with `session save`. Then preview in Studio, below.
 
 Big model? Give each subagent its own `session` to build a part at the same time, then `session merge` them. `session show` opens a copy in a normal window for the user.
@@ -87,7 +87,7 @@ Compare against the request or reference, fix the largest error first, and repea
 
 ## Upload (only when the user asks)
 
-Uploading creates permanent assets on a real account. If it isn't clear whether they belong to the user or a group, run `account` and ask. Run `groups` first: it shows exactly what will be published and which existing assets will be updated.
+Uploading creates permanent assets on a real account. If it isn't clear whether they belong to the user or a group, run `account` and ask. Run `groups` first: it shows what will be published and which existing assets will be updated. Give the user the numbers in its `creates` when you ask: every model also makes mesh and image assets, so 60 props can be 400 assets.
 
 ```lua
 return game:GetService("CoreGui").BlenderBridgeAgent.Call:Invoke("upload", {
@@ -97,6 +97,7 @@ return game:GetService("CoreGui").BlenderBridgeAgent.Call:Invoke("upload", {
 
 - If the job is still `running`, poll with `job { wait = 100 }`. Never start a second upload to retry.
 - Objects uploaded before are **updated in place** (a new version of the same asset id). `replace = false` forces a new asset. To update an asset this .blend doesn't know: `assetIds = { Crate = "123456" }`.
+- **Texture packs:** Studio also uploads a combined texture pack for each SurfaceAppearance, and refuses when many come at once (HTTP 429, "Failed to upload TexturePack" in the console). The piece still looks right in Studio but may be untextured for players. Read the console after an upload. For a refused one, wait about 95 seconds and set its color map again; do this before copying it around the map.
 - **Save the .blend afterwards** (`session save`), or the ids are lost and the next upload makes duplicates. If it has never been saved, ask the user where.
 - Copies land anchored in `Workspace.BlenderBridgeUploaded`. Move the ones the user wants and delete the rest.
 - Report each asset's name, id and version.

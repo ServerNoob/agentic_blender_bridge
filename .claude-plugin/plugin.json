@@ -1,6 +1,6 @@
 {
   "name": "blender-roblox-bridge",
-  "version": "2.4.0",
+  "version": "2.4.1",
   "description": "Build 3D models in Blender for Roblox with a fast Blender MCP server, live preview in Roblox Studio, readiness checks and asset uploads, driven by an AI agent.",
   "author": {
     "name": "Server Noob"

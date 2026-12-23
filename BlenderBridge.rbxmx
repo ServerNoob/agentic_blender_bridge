@@ -466,6 +466,7 @@ local function GroupInfo(g)
 		count = #g.ids,
 		parts = #g.rep.parts,
 		assetId = g.assetId,
+		creates = Upload.Count({ g }),
 		animations = (function()
 			local out = {}
 			for _,k in g.anims or {} do
@@ -797,16 +798,17 @@ Command("objects","Blender objects in the live preview. args: { filter = name su
 	return { total = #ids,objects = out }
 end)
 
-Command("groups","What an upload would publish: one Roblox model per unique Blender mesh (instances share one). assetId = existing model that replace=true will version with CreateAssetVersionAsync.",function()
+Command("groups","What an upload would publish: one Roblox model per unique Blender mesh (instances share one). assetId = existing model that replace=true will version with CreateAssetVersionAsync. creates = the most assets it can make (models, meshes, images, animations), for all groups and for each one.",function()
 	local out = {}
-	for _,g in Upload.Groups() do
+	local groups = Upload.Groups()
+	for _,g in groups do
 		table.insert(out,GroupInfo(g))
 	end
 	local boxes = {}
 	for _,item in Upload.Greyboxes() do
 		table.insert(boxes,Scene.Desired[item.id].n)
 	end
-	return { groups = out,greyboxes = boxes,sync = SyncState() }
+	return { groups = out,creates = Upload.Count(groups),greyboxes = boxes,sync = SyncState() }
 end)
 
 Command("account","The signed-in Studio user and their groups (upload creators). args: { refresh = false }",function(args)
@@ -4632,6 +4634,7 @@ local MAP_SLOTS = {
 	{ "EmissiveMask","EmissiveMaskContent" },
 }
 local SPACING = 2.1
+local THROTTLE_WAITS = { 10,30,95 }  -- seconds after each "too many requests"; shorter last waits were refused again
 local MESH_RETRIES = 10
 local OUTPUT_NAME = "BlenderBridgeUploaded"
 
@@ -4726,6 +4729,36 @@ function Upload.Groups()
 	return out
 end
 
+-- Every asset the groups would create: each gets a model, plus its meshes, images and animations, shared ones counted
+-- once. Ones already uploaded are reused, so this is the most an upload can make.
+function Upload.Count(groups)
+	local seen = {}
+	local n = { models = #groups,meshes = 0,images = 0,animations = 0 }
+	local function add(kind,key)
+		if not seen[kind .. key] then
+			seen[kind .. key] = true
+			n[kind] += 1
+		end
+	end
+	for _,g in groups do
+		for i,meshKey in g.rep.partMesh do
+			add("meshes",meshKey)
+			local mat = Store.Mat[g.rep.partMat[i]]
+			for _,slot in MAP_SLOTS do
+				local tkey = mat and mat.desc.maps and mat.desc.maps[slot[1]]
+				if tkey and Store.Tex[tkey] then
+					add("images",tkey)
+				end
+			end
+		end
+		for _,key in g.anims or {} do
+			add("animations",key)
+		end
+	end
+	n.total = n.models + n.meshes + n.images + n.animations
+	return n
+end
+
 function Upload.Greyboxes()
 	local out = {}
 	for id,item in Scene.Items do
@@ -4807,7 +4840,7 @@ local function Request(fn)
 		if not throttled or attempt == 4 then
 			return false,nil,err
 		end
-		task.wait(10 * attempt)
+		task.wait(THROTTLE_WAITS[attempt])
 	end
 	return false,nil,"Upload failed"
 end
