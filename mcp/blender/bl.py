@@ -4,6 +4,7 @@ Every function returns the object, with rotation and scale already applied unles
 import math
 import os
 import tempfile
+import time
 
 import bmesh
 import bpy
@@ -33,15 +34,22 @@ def box(name, size, at=(0, 0, 0), anchor="bottom", mat=None):
     return _place(mesh(name, v, f, mat), at, anchor, z)
 
 
-def cylinder(name, radius, height, at=(0, 0, 0), top=None, sides=16, anchor="bottom", mat=None):
-    """Upright cylinder; `top` is a different top radius (0 = cone)."""
+def _sides(radius):
+    """As many as it takes to look round: a corner may stick out 0.03 studs, so a bolt gets 6 and a barrel 18"""
+    n = math.pi / math.acos(1 - min(0.03 / max(radius, 1e-6), 1))
+    return min(32, max(6, 2 * math.ceil(n / 2)))
+
+
+def cylinder(name, radius, height, at=(0, 0, 0), top=None, sides=None, anchor="bottom", mat=None):
+    """Upright cylinder; `top` is a different top radius (0 = cone). sides: chosen by size, here and in all round shapes."""
     top = radius if top is None else top
     return lathe(name, [(radius, 0), (top, height)], at=Vector(at) - Vector((0, 0, _drop(anchor, height))), sides=sides, mat=mat)
 
 
-def sphere(name, radius, at=(0, 0, 0), sides=16, anchor="center", mat=None):
+def sphere(name, radius, at=(0, 0, 0), sides=None, anchor="center", mat=None):
     """UV sphere; radius may be (x, y, z) for an ellipsoid."""
     r = Vector(radius) if hasattr(radius, "__len__") else Vector((radius,) * 3)
+    sides = sides or _sides(max(r))
     rings = max(3, sides // 2)
     prof = [(math.sin(math.pi * i / rings), -math.cos(math.pi * i / rings)) for i in range(rings + 1)]
     ob = lathe(name, prof, sides=sides, mat=mat)
@@ -49,8 +57,9 @@ def sphere(name, radius, at=(0, 0, 0), sides=16, anchor="center", mat=None):
     return _place(ob, at, anchor, r.z)
 
 
-def lathe(name, profile, at=(0, 0, 0), sides=16, mat=None):
+def lathe(name, profile, at=(0, 0, 0), sides=None, mat=None):
     """Spins a [(radius, z), ...] outline (bottom to top) around Z, closed at both ends: bottles, wheels, barrels."""
+    sides = sides or _sides(max(r for r, _ in profile))
     verts, rings = [], []
     for r, z in profile:
         if r < 1e-6:
@@ -93,7 +102,7 @@ def beam(name, start, end, width, depth=None, mat=None):
     return _aim(ob, a, b)
 
 
-def rod(name, start, end, radius, end_radius=None, sides=12, mat=None):
+def rod(name, start, end, radius, end_radius=None, sides=None, mat=None):
     """Round bar from point to point."""
     a, b = Vector(start), Vector(end)
     n = (b - a).length
@@ -101,11 +110,12 @@ def rod(name, start, end, radius, end_radius=None, sides=12, mat=None):
     return _aim(ob, a, b)
 
 
-def tube(name, points, radius, sides=8, closed=False, smooth=True, mat=None):
-    """Round tube through points: handles, cables, pipes. `radius` may be a list, one per point."""
+def tube(name, points, radius, sides=None, closed=False, smooth=True, mat=None):
+    """Round tube through points: handles, cables, pipes. `radius` may be a list, one per point. sides: 4, 8, 12..."""
     cu = bpy.data.curves.new(name, "CURVE")
     cu.dimensions = "3D"
     radii = radius if hasattr(radius, "__len__") else [radius] * len(points)
+    sides = sides or (4 if max(radii) < 0.04 else 8 if max(radii) < 0.4 else 12)
     cu.bevel_depth, cu.bevel_resolution, cu.use_fill_caps = 1.0, max(0, sides // 4 - 1), True
     sp = cu.splines.new("BEZIER" if smooth else "POLY")
     pts = sp.bezier_points if smooth else sp.points
@@ -271,6 +281,8 @@ def join(name, *obs):
         for m in mats:
             out.materials.append(m)
     base.data = out
+    if any(OPEN in o for o in obs):
+        base[OPEN] = sum(o.get(OPEN, 0) for o in obs)
     for o in obs[1:]:
         bpy.data.objects.remove(o)
     base.name = name
@@ -319,6 +331,274 @@ def decimate(ob, triangles):
         ob.modifiers.new("Decimate", "DECIMATE").ratio = triangles / n
         apply(ob, modifiers=True)
     return ob
+
+
+def trim(ob, tolerance=0.005, unseen=()):
+    """Removes the triangles nobody would miss: faces buried inside other parts, cuts in flat areas, and curves finer than the
+    eye can tell. tolerance: how far the outline may move, as a part of the size (0 = nothing may move). unseen: sides that
+    are never seen where it will stand, such as ("bottom", "back"). Use it after join, before smooth and bake."""
+    me = ob.data
+    if me.shape_keys or ob.vertex_groups:
+        raise ValueError(f"{ob.name} is rigged or has shape keys: trim before that, because moving parts can uncover faces")
+    apply(ob, modifiers=True)
+    me = ob.data
+    solid = [not _see_through(m) for m in me.materials] or [True]
+    size = max(ob.dimensions)
+    # -- Moving corners would shift a picture that is already laid out on them
+    textured = bool(me.uv_layers) and any(n.type == "TEX_IMAGE" for m in me.materials if m and m.node_tree for n in m.node_tree.nodes)
+    bm = bmesh.new()
+    bm.from_mesh(me)
+    before = sum(e.is_boundary for e in bm.edges)
+    bmesh.ops.remove_doubles(bm, verts=bm.verts, dist=size * 1e-6)
+    _flatten(bm)
+    if tolerance > 0 and not textured:
+        bm = _coarser(bm, tolerance, size)
+        _flatten(bm)
+    bm.normal_update()
+    hidden = _buried(bm, size, solid)
+    low, high = bounds(ob).min - ob.matrix_world.translation, bounds(ob).max - ob.matrix_world.translation
+    for side in [unseen] if isinstance(unseen, str) else unseen:
+        axis, sign = {"left": (0, -1), "right": (0, 1), "front": (1, -1), "back": (1, 1), "bottom": (2, -1), "top": (2, 1)}[side]
+        edge = (high if sign > 0 else low)[axis]
+        hidden |= {f for f in bm.faces if f.normal[axis] * sign > 0.99 and abs(f.calc_center_median()[axis] - edge) < size * 0.01}
+    if len(hidden) < len(bm.faces):
+        bmesh.ops.delete(bm, geom=list(hidden), context="FACES")
+    bmesh.ops.delete(bm, geom=[v for v in bm.verts if not v.link_faces], context="VERTS")
+    # -- Where faces were taken out on purpose, check must not call it a hole
+    ob[OPEN] = ob.get(OPEN, 0) + max(0, sum(e.is_boundary for e in bm.edges) - before)
+    bm.to_mesh(me)
+    bm.free()
+    me.update()
+    bpy.context.view_layer.update()
+    return ob
+
+
+OPEN = "_open_edges"
+
+
+def _see_through(m):
+    b = next((n for n in m.node_tree.nodes if n.type == "BSDF_PRINCIPLED"), None) if m and m.node_tree else None
+    if not b:
+        return False
+    alpha, glass = b.inputs["Alpha"], b.inputs.get("Transmission Weight")
+    return bool(alpha.links) or alpha.default_value < 0.99 or bool(glass and (glass.links or glass.default_value > 0.01))
+
+
+def _flatten(bm):
+    """Joins faces that lie in one plane; what is drawn stays exactly the same"""
+    bmesh.ops.dissolve_limit(bm, angle_limit=math.radians(0.2), verts=bm.verts, edges=bm.edges, delimit={"MATERIAL", "UV", "SHARP", "SEAM"})
+
+
+def _buried(bm, size, solid):
+    """Faces that can't be seen from anywhere outside. A face hides what's behind it only from the side it's drawn on"""
+    tree = BVHTree.FromBMesh(bm)
+    faces = list(bm.faces)
+    golden = math.pi * (3 - math.sqrt(5))
+    sky = [Vector((math.sqrt(1 - z * z) * math.cos(golden * i), math.sqrt(1 - z * z) * math.sin(golden * i), z))
+           for i, z in ((i, 0.99 - 0.95 * i / 71) for i in range(72))]
+    tiny = size * 2e-5
+
+    def seen(p, d):
+        for _ in range(64):
+            hit, normal, index, _far = tree.ray_cast(p, d)
+            if hit is None:
+                return True
+            if normal.dot(d) > 0 and solid[min(faces[index].material_index, len(solid) - 1)]:
+                return False
+            p = hit + d * tiny
+        return False
+
+    corners = {}
+    for t in bm.calc_loop_triangles():
+        corners.setdefault(t[0].face, []).append([x.vert.co for x in t])
+    out = set()
+    for f, tris in corners.items():
+        n = f.normal
+        turn = n.to_track_quat("Z", "Y")
+        ways = [turn @ d for d in sky]
+        spots = []
+        for a, b, c in tris:
+            mid = (a + b + c) / 3
+            spots += [mid] + [mid.lerp(x, 0.95) for x in (a, b, c, (a + b) / 2, (b + c) / 2, (c + a) / 2)]
+        if not any(seen(p + n * tiny, d) for d in ways for p in spots):
+            out.add(f)
+    return out
+
+
+def _coarser(bm, tolerance, size):
+    """Each separate piece with as few triangles as keep its surface within the tolerance"""
+    left, pieces = set(bm.verts), []
+    while left:
+        todo, piece = [left.pop()], set()
+        while todo:
+            v = todo.pop()
+            piece.add(v)
+            for e in v.link_edges:
+                w = e.other_vert(v)
+                if w in left:
+                    left.remove(w)
+                    todo.append(w)
+        pieces.append(piece)
+    bm.verts.index_update()
+    pieces = [{v.index for v in p} for p in pieces]
+    out, known = bmesh.new(), {}
+    whole = bpy.data.meshes.new("_trim")
+    bm.to_mesh(whole)
+    ob = bpy.data.objects.new("_trim", whole)
+    bpy.context.scene.collection.objects.link(ob)
+    m = ob.modifiers.new("Decimate", "DECIMATE")
+    m.use_collapse_triangulate = False
+    try:
+        for keep in pieces:
+            part = bm.copy()
+            bmesh.ops.delete(part, geom=[v for v in part.verts if v.index not in keep], context="VERTS")
+            me = bpy.data.meshes.new("_trim")
+            part.to_mesh(me)
+            me.calc_loop_triangles()
+            count = len(me.loop_triangles)
+            co = [v.co for v in me.vertices]
+            dims = sorted(max(c[i] for c in co) - min(c[i] for c in co) for i in range(3))
+            # -- Measured on the whole object, as a small part covers few pixels, but never so much that a thin one loses its shape
+            allowed = max(min(size * tolerance, dims[0] * 0.08), size * tolerance * 0.3)
+            if count > 12:
+                key = (count, len(co), *(round(d / size, 3) for d in dims))
+                shape = _surface(me)
+                even = _without_loops(part, shape, allowed)
+                ob.data = me
+
+                def at(n):
+                    m.ratio = n / count
+                    bpy.context.view_layer.update()
+                    return bpy.data.meshes.new_from_object(ob.evaluated_get(bpy.context.evaluated_depsgraph_get()))
+                low, high, best = 4, count, None
+                if key in known:
+                    low = high = known[key]
+                    best = at(low) if low < count else None
+                    if best and not _near(shape, _surface(best), allowed):
+                        bpy.data.meshes.remove(best)
+                        low, high, best = 4, count, None
+                while high - low > max(1, count // 40):
+                    n = (low + high) // 2
+                    new = at(n)
+                    if new.polygons and _near(shape, _surface(new), allowed):
+                        high = n
+                        if best:
+                            bpy.data.meshes.remove(best)
+                        best = new
+                    else:
+                        low = n
+                        bpy.data.meshes.remove(new)
+                known[key] = high
+                # -- Evenly spaced edges look better than fewer crooked ones, unless there are far fewer
+                even.calc_loop_triangles()
+                if not best or high > len(even.loop_triangles) * 0.5:
+                    if best:
+                        bpy.data.meshes.remove(best)
+                    best = even
+                else:
+                    bpy.data.meshes.remove(even)
+                ob.data = whole
+                bpy.data.meshes.remove(me)
+                me = best
+            part.free()
+            out.from_mesh(me)
+            ob.data = whole
+            bpy.data.meshes.remove(me)
+    finally:
+        bpy.data.objects.remove(ob)
+        bpy.data.meshes.remove(whole)
+    bm.free()
+    return out
+
+
+def _without_loops(bm, shape, allowed):
+    """Takes whole edge loops out of round and bent shapes, every second, third or fourth one, while the surface stays near"""
+    best = bm.copy()
+    going, end = len(bm.faces) < 4000, time.monotonic() + 2
+    while going:
+        going = False
+        for family in range(len(_loops(best))):
+            if time.monotonic() > end:
+                break
+            for step in (2, 3, 4):
+                new = best.copy()
+                families = _loops(new)
+                if family >= len(families):
+                    new.free()
+                    break
+                gone = [e for loop in families[family][1::step] for e in loop]
+                if gone:
+                    bmesh.ops.dissolve_edges(new, edges=gone, use_verts=True)
+                me = bpy.data.meshes.new("_trim")
+                new.to_mesh(me)
+                good = gone and len(new.faces) > 3 and len(new.verts) < len(best.verts) and _near(shape, _surface(me), allowed)
+                bpy.data.meshes.remove(me)
+                if good:
+                    best.free()
+                    best, going = new, True
+                    break
+                new.free()
+    me = bpy.data.meshes.new("_trim")
+    best.to_mesh(me)
+    best.free()
+    return me
+
+
+def _loops(bm):
+    """Runs of edge loops that lie side by side, in order, such as the lines along a barrel. A real corner ends a run"""
+    def inner(e):
+        a = e.link_faces
+        return len(a) == 2 and e.smooth and not e.seam and a[0].material_index == a[1].material_index and e.calc_face_angle(4) < 0.9
+
+    loop_of, loops = {}, []
+    for first in bm.edges:
+        if first in loop_of or not inner(first):
+            continue
+        loop = [first]
+        loop_of[first] = len(loops)
+        for v in first.verts:
+            e = first
+            while len(v.link_edges) == 4:
+                e = next((x for x in v.link_edges if not set(x.link_faces) & set(e.link_faces)), None)
+                if e is None or e in loop_of or not inner(e):
+                    break
+                loop_of[e] = len(loops)
+                loop.append(e)
+                v = e.other_vert(v)
+        loops.append(loop)
+
+    beside = [[] for _ in loops]
+    for i, loop in enumerate(loops):
+        for f in loop[0].link_faces:
+            if len(f.verts) == 4:
+                j = loop_of.get(next((e for e in f.edges if not set(e.verts) & set(loop[0].verts)), None))
+                if j is not None and j != i and j not in beside[i]:
+                    beside[i].append(j)
+    done, families = set(), []
+    for start in sorted(range(len(loops)), key=lambda i: len(beside[i])):
+        if start in done:
+            continue
+        run, i = [], start
+        while i is not None:
+            done.add(i)
+            run.append(loops[i])
+            i = next((j for j in beside[i] if j not in done), None)
+        if len(run) > 1:
+            families.append(run)
+    return families
+
+
+def _surface(me):
+    """A mesh to measure distances to, and points all over it"""
+    me.calc_loop_triangles()
+    co = [v.co.copy() for v in me.vertices]
+    tris = [tuple(t.vertices) for t in me.loop_triangles]
+    points = co + [(co[a] + co[b] + co[c]) / 3 for a, b, c in tris] + [(co[e.vertices[0]] + co[e.vertices[1]]) / 2 for e in me.edges]
+    return BVHTree.FromPolygons(co, tris, all_triangles=True), points[::max(1, len(points) // 3000)]
+
+
+def _near(a, b, limit):
+    return all(tree.find_nearest(p, limit)[0] is not None for tree, points in ((a[0], b[1]), (b[0], a[1])) for p in points)
 
 
 def to_mesh(ob):

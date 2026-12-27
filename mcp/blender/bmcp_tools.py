@@ -37,6 +37,7 @@ class Fail(Exception):
 
 class State:
     path = ""           # the user's file; bpy.data.filepath points at a checkpoint after an undo
+    saved = None        # version_of that file when it was last opened or saved here
     checkpoints = []    # (label, file)
     count = 0
     save_seconds = 0.0
@@ -216,12 +217,22 @@ def user_view():
 
 # ---------------------------------------------------------------- files
 
+def version_of(path):
+    """Changes when anyone saves the file; None if there is none"""
+    try:
+        s = os.stat(path)
+        return s.st_mtime_ns, s.st_size
+    except OSError:
+        return None
+
+
 def open_file(path, overwrite=False):
     if State.live and bpy.data.is_dirty and not overwrite:
         raise Fail("The user's open file has unsaved changes. Save it first (session save), or pass overwrite=true if they agreed to lose them")
     path = os.path.abspath(os.path.expanduser(path))
     if not os.path.isfile(path):
         raise Fail(f"No such file: {path}")
+    State.saved = version_of(path)
     load(path)
     State.path = path
     State.checkpoints.clear()
@@ -237,11 +248,13 @@ def save(path=None, overwrite=False):
         path += ".blend"
     if path != State.path and os.path.exists(path) and not overwrite:
         raise Fail(f"{path} already exists. Pick another name, or pass overwrite=true if the user agreed")
+    if path == State.path and not State.live and not overwrite and State.saved and version_of(path) not in (None, State.saved):
+        raise Fail(f"{path} was saved by someone else (the user, or another chat) after it was opened here. Save under another path, or pass overwrite=true if the user agreed to lose that version")
     os.makedirs(os.path.dirname(path), exist_ok=True)
     if bpy.context.mode != "OBJECT":
         bpy.ops.object.mode_set(mode="OBJECT")
     bpy.ops.wm.save_as_mainfile(filepath=path)
-    State.path = path
+    State.path, State.saved = path, version_of(path)
     return {"text": f"Saved {path}"}
 
 
@@ -878,9 +891,9 @@ def surface(o, dg):
         bmesh.ops.remove_doubles(bm, verts=bm.verts, dist=1e-5)
         holes = sum(1 for e in bm.edges if len(e.link_faces) == 1)
         bad = sum(1 for e in bm.edges if len(e.link_faces) > 2)
-        if holes:
+        if holes > o.get(bl.OPEN, 0):  # more than bl.trim opened on purpose
             out.append(f"{o.name}: {holes} open edges (holes). Fine if hidden, otherwise close them: Roblox doesn't draw back faces")
-        elif not bad and bm.calc_volume(signed=True) * o.matrix_world.determinant() < 0:
+        elif not holes and not bad and bm.calc_volume(signed=True) * o.matrix_world.determinant() < 0:
             out.append(f"{o.name}: inside out. Use bl.clean(ob)")
         if bad:
             out.append(f"{o.name}: {bad} edges shared by 3+ faces. bl.fuse overlapping parts, or bl.clean")
@@ -1009,8 +1022,37 @@ def overlap_area(a, b):
     return total
 
 
+def spare(target):
+    """Objects that would look the same with far fewer triangles, measured on a copy"""
+    out, done, end = [], set(), time.monotonic() + 20
+    for o in targets(target):
+        if o.type != "MESH" or o.data in done or o.vertex_groups or o.data.shape_keys or time.monotonic() > end:
+            continue
+        done.add(o.data)
+        o.data.calc_loop_triangles()
+        copy = o.copy()
+        copy.data = o.data.copy()
+        bpy.context.scene.collection.objects.link(copy)
+        try:
+            bl.apply(copy, modifiers=True)
+            copy.data.calc_loop_triangles()
+            now = len(copy.data.loop_triangles)
+            if not 60 <= now <= 20000:
+                continue
+            bl.trim(copy)
+            copy.data.calc_loop_triangles()
+            less = len(copy.data.loop_triangles)
+        finally:
+            me = copy.data
+            bpy.data.objects.remove(copy)
+            bpy.data.meshes.remove(me)
+        if now - less >= max(30, now * 0.2):
+            out.append(f"Too many triangles: {o.name} has {now} and would look much the same with {less}. bl.trim(ob) before smooth and bake")
+    return out
+
+
 def check(target=None):
-    found = problems(target)
+    found = problems(target) + spare(target)
     f = facts()
     names = [o.name for o in targets(target) if o.type == "MESH"]
     head = f"{len(names)} mesh objects, {sum(f[n][3] for n in names if n in f)} triangles"

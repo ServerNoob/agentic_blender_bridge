@@ -41,10 +41,11 @@ from bmcp_timers import Timers  # noqa: E402
 
 
 def start_bridge(timers, options):
-    """BlenderBridge's live link to Roblox Studio, when the add-on is installed. Returns its port."""
+    """BlenderBridge's live link to Roblox Studio, when the add-on is installed. Returns its runtime module."""
     runtime = next((m for n, m in list(sys.modules.items()) if n.endswith("blender_bridge.runtime")), None)
     if runtime is None:
         return None
+    runtime.project = options.get("project", "")
     if hasattr(runtime, "identify"):  # add-on 1.4 and newer
         runtime.identify(options["name"], options["instance"], lambda: tools.State.path)
     if not runtime.running():
@@ -52,7 +53,7 @@ def start_bridge(timers, options):
     if not runtime.running():
         return None
     timers.register(runtime._timer, persistent=True)
-    return runtime.server.port
+    return runtime
 
 
 def main():
@@ -69,7 +70,8 @@ def main():
             bpy.data.objects.remove(o)
         bpy.ops.outliner.orphans_purge(do_recursive=True)
     tools.State.path = bpy.data.filepath
-    port = start_bridge(timers, options) if options.get("bridge") else None
+    tools.State.saved = tools.version_of(bpy.data.filepath)
+    bridge = start_bridge(timers, options) if options.get("bridge") else None
 
     requests = queue.Queue()
     current = [None]
@@ -92,13 +94,14 @@ def main():
         requests.put(None)
 
     threading.Thread(target=read, daemon=True).start()
-    reply({"ready": True, "version": bpy.app.version_string, "studioPort": port, "tmp": tools.TMP, "recover": recover})
+    reply({"ready": True, "version": bpy.app.version_string, "studioPort": bridge.server.port if bridge else None, "instance": options["instance"], "tmp": tools.TMP, "recover": recover})
 
-    wait = 0.02 if port else 0.5
     last = 0.0
     while True:
+        # -- Slower while no Studio is connected: each open chat has a Blender that waits here
+        previewed = bridge and bridge.engine.sessions
         try:
-            req = requests.get(timeout=wait)
+            req = requests.get(timeout=0.02 if previewed else 0.2 if bridge else 0.5)
         except queue.Empty:
             req = {}
         if req is None:
@@ -119,7 +122,7 @@ def main():
                 reply({"id": req["id"], "error": f"{type(e).__name__}: {e}"})
             sys.stdout.flush()
         timers.run()
-        if port and time.monotonic() - last > 0.1:
+        if previewed and time.monotonic() - last > 0.1:
             last = time.monotonic()
             # -- A window would do this between events; it's what tells the bridge about edits
             bpy.context.view_layer.update()

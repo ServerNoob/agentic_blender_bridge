@@ -8,7 +8,7 @@ Gives an AI agent its own Blenders, without windows, or lets it work in the Blen
 |---|---|
 | `run` | Python in Blender, plus `bl`, helpers that place, join, cut and bake parts correctly. A script that fails is undone completely, and outdated Blender names get a suggested fix |
 | `look` | The model from several angles in one picture: textures, clay, parts, wireframe, normals |
-| `check` | What pictures hide: floating parts and how far to move them, flickering faces, holes, and what Roblox can't use |
+| `check` | What pictures hide: floating parts and how far to move them, flickering faces, holes, triangles nobody would miss, and what Roblox can't use |
 | `compare` | Scores the outline against one or more reference pictures and says where it's too wide or narrow |
 | `tune` | Tries hundreds of versions on several Blenders and finds the numbers that match the reference best |
 | `variants` | Tries up to 12 different scripts at once and shows them side by side |
@@ -29,7 +29,7 @@ On Windows the file is `blender-roblox-mcp.exe`. Run it with `doctor` to check t
 | Environment variable | |
 |---|---|
 | `BLENDER` | Path of Blender, if it isn't in the usual place |
-| `BLENDER_MCP_MAX` | How many Blenders may work at once. The default leaves about 2 GB of memory and two cores for each |
+| `BLENDER_MCP_MAX` | How many Blenders may work at once, for all chats together. The default leaves about 2 GB of memory and two cores for each |
 
 ## Good to know
 
@@ -37,6 +37,8 @@ On Windows the file is `blender-roblox-mcp.exe`. Run it with `doctor` to check t
 - Blender starts at the first tool call and quits when the chat ends. Unsaved work is kept in `~/.blender_bridge/recovered`.
 - Your own Blender window is left alone, unless the agent is told to use session `user`; see below.
 - With the BlenderBridge add-on installed, session `main` and any made with `studio=true` can be previewed live in Roblox Studio.
+- `bl.trim` removes triangles that don't show: faces buried inside other parts, cuts in flat areas, and curves finer than the eye can tell. It measures how far the surface moves and stays within a tolerance.
+- Several chats can work at the same time, each with its own Blenders. See [Several agents at once](../README.md#several-agents-at-once).
 - Only `textures` and `bl.texture` use the internet, to reach Poly Haven.
 
 ## Working in your open Blender

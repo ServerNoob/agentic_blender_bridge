@@ -23,11 +23,12 @@ SERVER = os.path.abspath(ARGS[0])
 TMP = tempfile.mkdtemp(prefix="bmcp e2e ")  # the space is on purpose
 # -- Its own home, so recovery files don't land in the real one
 ENV = {**os.environ, "HOME": TMP, "USERPROFILE": TMP}
+ENV.pop("CLAUDE_PROJECT_DIR", None)
 
 
 class Client:
-    def __init__(self):
-        self.p = subprocess.Popen([SERVER], stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=ENV)
+    def __init__(self, folder=None, env=None):
+        self.p = subprocess.Popen([SERVER], stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=env or ENV, cwd=folder)
         self.n, self.wait, self.progress, self.lock = 0, {}, [], threading.Lock()
         threading.Thread(target=self.read, daemon=True).start()
         self.info = self.ask("initialize", {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "e2e", "version": "1"}})
@@ -264,6 +265,80 @@ assert (px[:,0]-px[:,2]>0.15).mean()>0.2 and ((px.max(1)-px.min(1)<0.1)&(px.max(
         m.bad("run", "search with the textures tool", code="bl.texture('no_such_thing_here')")
 
 
+def triangles(m):
+    """Nothing is spent on what can't be seen, and what can be seen stays"""
+    count = "def n(o): o.data.calc_loop_triangles(); return len(o.data.loop_triangles)\n"
+    m.ok("run", "bolt 20 barrel", code=count + "print('bolt', n(bl.cylinder('Bolt',0.05,0.1)), 'barrel', n(bl.cylinder('Barrel',1.5,3,(5,0,0))))")
+    m.ok("session", action="undo")
+    m.ok("run", code="""
+parts=[bl.box('Body',(3,2,1.2)), bl.extrude('Lid',[(math.cos(a),1.2+math.sin(a)) for a in (math.pi*i/24 for i in range(25))],3,plane='YZ')]
+parts+=[bl.sphere(f'Knob{i}',0.07,(i*0.3-1.2,-1.05,0.6),sides=16) for i in range(9)]
+bl.join('Chest',*parts)""")
+    text = m.ok("check", "Too many triangles: Chest has", "bl.trim(ob)")
+    assert "Chest." not in m.ok("inspect"), "check must clean up the copies it measures on"
+    out = m.ok("run", code=count + """
+o=bpy.data.objects['Chest']; a,size=n(o),o.dimensions.copy(); bl.trim(o); b=n(o)
+assert b < a*0.25, (a,b)
+assert (o.dimensions-size).length < 0.02, (size, o.dimensions)
+top=max(p.normal.z for p in o.data.polygons); assert top > 0.9
+bl.trim(o,unseen='bottom'); assert n(o) < b and not any(p.normal.z < -0.99 and p.center.z < -0.5 for p in o.data.polygons)
+print(a,'->',b,'->',n(o))""")
+    print("      " + out.splitlines()[0])
+    text = m.ok("check")
+    assert "Too many" not in text and "open edges" not in text, "what trim opened isn't a hole: " + text
+    m.ok("run", code=count + """
+crate=bl.cut(bl.box('Crate',(2,2,2)),bl.box('Inside',(1.8,1.8,2),(0,0,0.1))); a=n(crate); bl.trim(crate); assert n(crate)==a, 'the inside of an open crate shows'
+glass=bl.material('Glass'); next(x for x in glass.node_tree.nodes if x.type=='BSDF_PRINCIPLED').inputs['Alpha'].default_value=0.3
+for name,mat,want in (('Lamp',glass,24),('Solid',None,12)):
+    o=bl.join(name,bl.box(name,(2,2,2),mat=mat),bl.box(name+'In',(1,1,1),(0,0,0.5),mat=bl.material('Red'))); bl.trim(o); assert n(o)==want,(name,n(o))
+bpy.ops.mesh.primitive_grid_add(x_subdivisions=20,y_subdivisions=20); g=bpy.context.object; bl.trim(g,tolerance=0); assert n(g)==2
+""")
+    m.bad("run", "is rigged", code="o=bl.sphere('Arm',1); o.vertex_groups.new(name='Bone'); bl.trim(o)")
+
+
+def chats(m):
+    """Two chats at the same time, each with its own game"""
+    if not ADDON:
+        return print("    skipped: no --addon")
+    env, _ = with_addon()
+    kart, farm = (Client(d, env) for d in (os.path.join(TMP, "kart"), os.path.join(TMP, "farm")) if not os.makedirs(d))
+    try:
+        first = [c.ok("run", "To preview this in Studio: connect { instance = ", code=f"bl.box('{n}',(1,1,1))") for c, n in ((kart, "Kart"), (farm, "Barn"))]
+        ids = [t.split('instance = "')[1].split('"')[0] for t in first]
+        assert ids[0] != ids[1] and all(i.endswith("-main") for i in ids), ids
+        assert "To preview" not in kart.ok("inspect", "Kart"), "once is enough"
+        assert "Barn" not in kart.ok("session", ids[0], action="list") + kart.ok("inspect")
+        seen = {}
+        for port in [p for base in (51580, 28580, 38580) for p in range(base, base + 8)]:
+            try:
+                with socket.create_connection(("127.0.0.1", port), 0.3) as s:
+                    s.sendall(b"GET /info HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                    info = json.loads(b"".join(iter(lambda: s.recv(65536), b"")).split(b"\r\n\r\n", 1)[1])
+                    seen[info["instance"]] = info["project"], info["session"]
+            except OSError:
+                pass
+        assert seen.get(ids[0]) == ("kart", "main") and seen.get(ids[1]) == ("farm", "main"), seen
+        kart.ok("session", ids[0], action="restart")
+        # -- One file open in both: the second save must not quietly undo the first
+        blend = os.path.join(TMP, "shared.blend")
+        kart.ok("session", action="save", path=blend)
+        farm.ok("session", action="open", path=blend)
+        farm.ok("run", code="bl.box('Added',(1,1,1),(3,0,0))")
+        farm.ok("session", "Saved", action="save")
+        kart.bad("session", "saved by someone else", action="save")
+        kart.ok("session", "Saved", action="save", overwrite=True)
+        kart.ok("session", "Saved", action="save")
+        # -- They share out the computer
+        search = {"script": "bl.box('B',(P['a'],1,1),(5,0,0)); score=-(P['a']-2)**2", "params": {"a": [0.5, 5]}}
+        n, q = kart.post("tools/call", {"name": "tune", "arguments": {**search, "seconds": 9}})
+        time.sleep(3)
+        farm.ok("tune", "on 1 Blenders (other chats are using the rest)", seconds=3, **search)
+        assert "isError" not in q.get(timeout=60)["result"]
+    finally:
+        kart.close()
+        farm.close()
+
+
 # -- Plays the user: runs what the test writes to a file, as if they had done it by hand
 USER = """
 import bpy, os, sys, traceback
@@ -321,18 +396,24 @@ def open_window(exe, env):
     return p
 
 
-def window(m):
-    if not ADDON:
-        return print("    skipped: no --addon")
-    m.bad("inspect", "No open Blender window found", session="user")
+def with_addon():
+    """Settings for Blender with the add-on, and where Blender is"""
     exe = next(x.split(": ", 1)[1] for x in subprocess.run([SERVER, "doctor"], capture_output=True, text=True, env=ENV).stdout.splitlines() if x.startswith("Blender: "))
     env = {**ENV, "BLENDER_USER_RESOURCES": os.path.join(TMP, "blender settings")}
     # -- Blender ignores a settings folder that doesn't exist and uses the real one, so make sure before anything is saved
-    os.makedirs(os.path.join(env["BLENDER_USER_RESOURCES"], "config"))
+    os.makedirs(os.path.join(env["BLENDER_USER_RESOURCES"], "config"), exist_ok=True)
     where = subprocess.run([exe, "-b", "--factory-startup", "--python-expr", "import bpy; print('SETTINGS', ascii(bpy.utils.user_resource('CONFIG')))"], env=env, capture_output=True, text=True).stdout
     assert os.path.basename(TMP) in where.split("SETTINGS", 1)[1].splitlines()[0], "Blender would use the real settings"
     done = subprocess.run([exe, "--command", "extension", "install-file", "-r", "user_default", "-e", ADDON], env=env, check=True, capture_output=True, text=True)
     assert "not loaded" not in done.stdout, done.stdout
+    return env, exe
+
+
+def window(m):
+    if not ADDON:
+        return print("    skipped: no --addon")
+    m.bad("inspect", "No open Blender window found", session="user")
+    env, exe = with_addon()
     global FIRST
     w = FIRST = open_window(exe, env)
     others = [w]
@@ -433,7 +514,7 @@ def window(m):
         assert "Other" not in m.ok("inspect", **u)
         m2 = Client()
         m2.bad("inspect", "Several Blender windows", f"user:{w.pid}", "user's file.blend", **u)
-        m2.ok("run", "+ Two", code="bl.box('Two',(1,1,1))", session=f"user:{w.pid}")
+        m2.ok("run", "+ Two", "Another agent also works in this window", code="bl.box('Two',(1,1,1))", session=f"user:{w.pid}")
         m2.ok("inspect", "user's file.blend", session=f"user:{w.pid}")
         m2.close()
         m.ok("run", "+ Three", code="bl.box('Three',(1,1,1),(3,0,0))", **u)
@@ -456,7 +537,7 @@ def window(m):
     m.bad("inspect", "No open Blender window found", session="user:" + str(others[-1].pid))
 
 
-GROUPS = {f.__name__: f for f in (basics, cancel, crash, sessions, files, matching, two_views, finishing, window)}
+GROUPS = {f.__name__: f for f in (basics, cancel, crash, sessions, files, matching, two_views, finishing, triangles, chats, window)}
 failed = []
 for GROUP, test in GROUPS.items():
     if any(a in GROUPS for a in ARGS) and GROUP not in ARGS:

@@ -1,0 +1,15 @@
+schema_version = "1.0.0"
+
+id = "blender_bridge"
+version = "1.6.0"
+name = "BlenderBridge"
+tagline = "Live-preview your Blender scene inside Roblox Studio"
+maintainer = "BlenderBridge"
+type = "add-on"
+license = ["SPDX:MIT"]
+blender_version_min = "4.2.0"
+tags = ["Import-Export", "Game Engine"]
+
+[permissions]
+network = "Local servers that Roblox Studio and your AI agent connect to"
+files = "Reads textures for Studio, tells your agent this window is open"

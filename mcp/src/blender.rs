@@ -115,6 +115,8 @@ pub struct Blender {
     path: Mutex<String>,
     busy: Mutex<bool>,
     free: Condvar,
+    /// Whether the agent has been told how Studio finds this one
+    told: AtomicBool,
 }
 
 enum To {
@@ -171,7 +173,7 @@ impl Drop for Turn<'_> {
 impl Blender {
     pub fn start(name: &str, file: Option<&Path>, clean: bool, recover: bool) -> Res<Self> {
         let log = folder().join(format!("blender{}.log", number()));
-        let options = json!({"bridge": !clean, "recover": if recover { json!(home().join("recovered")) } else { Value::Null }, "name": name,
+        let options = json!({"bridge": !clean, "recover": if recover { json!(home().join("recovered")) } else { Value::Null }, "name": name, "project": project(),
             // -- The same after a restart, so Studio finds it again
             "instance": format!("{}-{name}", folder().file_name().unwrap_or_default().to_string_lossy().rsplit('_').next().unwrap_or_default())});
         let mut cmd = Command::new(find()?);
@@ -194,7 +196,7 @@ impl Blender {
         let shared = Arc::new(Shared { start: Mutex::new(Start::Waiting), started: Condvar::new(), waiting: Mutex::default(), open: AtomicBool::new(true) });
         let s = shared.clone();
         std::thread::spawn(move || listen(BufReader::new(output), &s));
-        Blender { name: name.into(), clean, to, input: Mutex::new(Some(input)), shared, path: Mutex::default(), busy: Mutex::new(false), free: Condvar::new() }
+        Blender { name: name.into(), clean, to, input: Mutex::new(Some(input)), shared, path: Mutex::default(), busy: Mutex::new(false), free: Condvar::new(), told: AtomicBool::new(false) }
     }
 
     /// A window the user has open. The name is "user", or "user:" and its process id when there are several
@@ -211,7 +213,7 @@ impl Blender {
                         To put a model from another session in a window, use session show");
         };
         let _ = c.set_nodelay(true);
-        let hello = json!({"key": w.key, "name": name, "python": scripts()?});
+        let hello = json!({"key": w.key, "name": name, "project": project(), "python": scripts()?});
         c.write_all(format!("{hello}\n").as_bytes())?;
         Ok(Self::on(name, false, To::Window(c.try_clone()?), Box::new(c.try_clone()?), c))
     }
@@ -239,6 +241,27 @@ impl Blender {
     /// What Blender said when it was ready: version, studioPort, tmp, recover
     pub fn hello(&self) -> Value {
         if let Start::Ready(v) = &*self.shared.start.lock().unwrap() { v.clone() } else { Value::Null }
+    }
+
+    /// How Studio finds exactly this one, when it can be previewed there. Other chats have a "main" too
+    pub fn studio(&self) -> Option<String> {
+        let hello = self.hello();
+        let port = hello["studioPort"].as_u64()?;
+        Some(hello["instance"].as_str().map_or(format!("port = {port}"), |i| format!("instance = \"{i}\"")))
+    }
+
+    /// What the agent has to know once about this Blender
+    pub fn news(&self) -> String {
+        if self.told.swap(true, Ordering::Relaxed) {
+            return String::new();
+        }
+        let mut out = self.studio().map(|s| format!("\nTo preview this in Studio: connect {{ {s} }}")).unwrap_or_default();
+        let hello = self.hello();
+        let others: Vec<&str> = hello["others"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+        if !others.is_empty() {
+            out += &format!("\nAnother agent also works in this window ({}). Ask the user whether that's intended before you change anything", others.join(", "));
+        }
+        out
     }
 
     pub fn path(&self) -> String {

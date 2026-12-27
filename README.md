@@ -32,10 +32,10 @@ This installs the Blender MCP server (Mac and Windows) and the agent skill. It d
 
 | File | What it is |
 |---|---|
-| `BlenderBridge.rbxmx` | Roblox Studio plugin (v2.3-agent) |
-| `blender_bridge.zip` | Blender add-on / extension (v1.5.0) |
+| `BlenderBridge.rbxmx` | Roblox Studio plugin (v2.4-agent) |
+| `blender_bridge.zip`, `addon/` | Blender add-on / extension (v1.6.0), and its source. Build it with `blender --command extension build --source-dir addon --output-filepath blender_bridge.zip` |
 | `programs/`, `mcp/` | The Blender MCP server: programs for Mac and Windows, and their source |
-| `skills/blender-roblox-bridge/SKILL.md` | Optional: instructions an AI agent loads to use the bridge |
+| `skills/blender-roblox-bridge/` | Optional: instructions an AI agent loads to use the bridge |
 | `.claude-plugin/` | Makes this repo a Claude plugin marketplace. Raise `version` in `plugin.json` with every release, or installed copies won't update |
 | `THIRD_PARTY_NOTICES.md` | License of the PNG library bundled in the plugin |
 
@@ -81,7 +81,7 @@ If you skip this, the live preview still works, but uploads fail with:
 3. Open the **⌄** menu at the top right and choose **Install from Disk…**, then select `blender_bridge.zip`.
 4. Make sure **BlenderBridge** is enabled under **Add-ons**.
 5. Optional, in the add-on's preferences:
-   - **First Port** (default `51580`). Each Blender window takes the first free port in the 8 ports from here, so Studio can list several open windows.
+   - **First Port** (default `51580`). Each Blender takes the first free port of the 8 from here, or of 8 from `28580` or `38580`. Those are there because Windows sometimes reserves a whole block of ports for WSL or Hyper-V.
    - **Listen On:** *This computer only* (default) or *Local network* (needs an access token, see [Security](#security)).
    - **Start Server Automatically** (default on).
 
@@ -135,7 +135,7 @@ print(api.Call:Invoke("connect", { timeout = 45 }))  -- connect and wait for the
 | Command | What it does |
 |---|---|
 | `status` | Connection, Blender file, sync state, stats, settings, recent log |
-| `instances` / `connect` / `disconnect` | List Blender windows and connect to one (`{ session = "main" }`, `{ file = "scene.blend" }` or `{ port = 51581 }` when several are open) |
+| `instances` / `connect` / `disconnect` | List Blender windows and connect to one (`{ instance = "..." }`, or `session`, `file` or `port` when only one matches) |
 | `waitSynced { timeout }` | Wait until Blender confirms every change was sent and Studio has built it (`verify` does this too) |
 | `verify { object }` | One call after each edit: waits for the sync, lists only what failed to arrive, and frames the object for a screenshot |
 | `objects { filter }` | Objects in the preview: built/pending, triangle count, saved `assetId`, rig and animations, Studio instance path |
@@ -164,6 +164,19 @@ Each finished job reports the model `assetId`, its `version`, whether it `replac
 
 The `BlenderBridgeAgent` folder also mirrors live state in attributes (`State`, `File`, `Settled`, `Objects`, `Pending`, `Uploading`, `Job`, `JobProgress`), and its `Event` fires on state changes and new log lines.
 
+### Several agents at once
+
+You can have several Claude chats open, each working on its own game in its own Studio window:
+
+- Every chat runs its own Blenders. They all call theirs `main`, so `connect` takes an `instance`, which is unique. The MCP server tells the agent which one is its own.
+- `connect` refuses to guess. It also refuses a Blender that another Studio window previews (unless `share = true`), and to take a Studio window away from another agent (unless `switch = true`).
+- When a Blender closes, Studio only reconnects to that same one, never to another that got its port.
+- Plugin settings and upload history are saved for each place. Only `host`, `port` and `token` are shared.
+- Chats share the computer: `tune` and `variants` use the Blenders that other chats leave free.
+- If two chats have the same .blend open, the second one to save is told that the file has changed.
+
+To choose by hand, click **Connect** in the Studio panel: it lists each Blender with its project folder.
+
 ### Blender helpers
 
 ```python
@@ -181,7 +194,7 @@ bb.set_asset_id("Crate", "123456")             # make the next upload version th
 
 ### Agent skill
 
-`skills/blender-roblox-bridge/SKILL.md` teaches an agent the full loop: connect, edit and `check`, `verify` and screenshot, then upload or re-version, plus the modeling rules Roblox needs. In Claude, use the [quick install](#quick-install-for-claude). For other agents, copy the `blender-roblox-bridge` folder into the agent's skills folder.
+`skills/blender-roblox-bridge` teaches an agent the full loop: build and `check`, `verify` and screenshot, then upload or re-version, plus how to model for Roblox without wasting triangles. Setup and upload steps are in files of their own, read only when needed. In Claude, use the [quick install](#quick-install-for-claude). For other agents, copy the `blender-roblox-bridge` folder into the agent's skills folder.
 
 ---
 
@@ -205,7 +218,7 @@ bb.set_asset_id("Crate", "123456")             # make the next upload version th
 | "No Blender windows found" | Start the server in Blender's **Bridge** panel. Check that Studio was allowed to connect to `localhost`. If you changed the add-on's **First Port**, set the plugin's `port` to match: `Call:Invoke("settings", { set = { port = 51600 } })` |
 | Objects never appear or stay pending | Check the **Bridge** panel's material notes and Blender's system console, then click **Resync Everything** |
 | An upload created a new asset instead of a new version | The object had no `assetID` (unsaved .blend or a new object). Pass `assetIds`, or set the id with `bb.set_asset_id` |
-| Several Blenders open | The panel's **Connect** button picks the first one. To choose, call `instances`, then `connect { session = ... }`, `connect { file = ... }` or `connect { port = ... }` |
+| Several Blenders open | The panel's **Connect** button lists them. Agents call `instances`, then `connect { instance = ... }` |
 
 ---
 

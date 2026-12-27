@@ -98,17 +98,31 @@ function AssetIds.Seed(kind,entries)
 	end
 end
 
-local Anims = {}
+-- Animations are found by action name, and another file's "Walk" is a different animation: mixing them up would publish one
+-- game's animation as a new version of another's
+local Anims = {}     -- saved in the open file
+local NewAnims = {}  -- uploaded since it was opened
+local Source = nil
+
+function AssetIds.SetSource(source)
+	if Source ~= source then
+		Source = source
+		table.clear(Anims)
+		table.clear(NewAnims)
+	end
+end
 
 function AssetIds.GetAnim(creator,action)
-	return Anims[Key(creator,action)]
+	local key = Key(creator,action)
+	return NewAnims[key] or Anims[key]
 end
 
 function AssetIds.SetAnim(creator,action,id,contentKey)
-	Anims[Key(creator,action)] = { id = id,key = contentKey }
+	NewAnims[Key(creator,action)] = { id = id,key = contentKey }
 end
 
 function AssetIds.SeedAnims(entries)
+	table.clear(Anims)
 	for action,entry in (entries or {}) do
 		if type(entry) == "table" and type(entry[1]) == "string" and type(entry[2]) == "string" and string.match(entry[2],"^%d+$") then
 			Anims[Key(entry[1],action)] = { id = entry[2],key = tostring(entry[3] or "") }
@@ -641,7 +655,7 @@ Command("status","Connection, Blender info, preview/sync state, upload state, se
 			state = Connection.State,
 			detail = Connection.Detail,
 			latencyMs = if Connection.Latency then math.round(Connection.Latency) else nil,
-			target = if t then { port = t.port,instance = t.instance,session = t.session,file = t.file,path = t.path } else nil,
+			target = if t then { port = t.port,instance = t.instance,session = t.session,project = t.project,file = t.file,path = t.path } else nil,
 		},
 		blender = if Bridge.Blender.version then {
 			version = Bridge.Blender.version,
@@ -670,47 +684,69 @@ Command("status","Connection, Blender info, preview/sync state, upload state, se
 	}
 end)
 
-Command("instances","Scan for Blender windows running the add-on. Returns [{ port, instance, session, file, path, version, objects, clients }]. session is the name an agent's MCP server gave that Blender (empty for a normal window).",function()
+Command("instances","Scan for Blender windows running the add-on. Returns [{ port, instance, session, project, file, path, version, objects, clients }]. session is the name an agent's MCP server gave that Blender (empty for a normal window), and project the folder that agent works in. clients = connected Studio windows.",function()
 	Instances.Scan()
 	return { instances = Instances.List,error = Instances.LastError }
 end)
 
-Command("connect","Connect to a Blender window and (by default) wait until its scene has synced. args: { session?, instance?, port?, file?, path?, wait = true, timeout = 45 }. With no selector it reuses the last window, or the only one open.",function(args)
+-- The Blender that args name, or an error that lists the open ones. Several agents may each have one called "main", so
+-- anything that isn't certain is refused
+local function PickBlender(args,list)
+	local asked,found = false,{}
+	for _,info in list do
+		local same = true
+		for _,key in { "instance","session","port","path","file" } do
+			local want = args[key]
+			if want ~= nil then
+				asked = true
+				same = same and string.lower(tostring(info[key])) == string.lower(tostring(want))
+			end
+		end
+		if same then
+			table.insert(found,info)
+		end
+	end
+	if asked and #found == 1 then
+		return found[1]
+	end
+	if not asked then
+		for _,info in list do
+			if Connection.Target and Connection.Target.instance == info.instance then
+				return info
+			end
+		end
+		if #list == 1 and not Instances.Owner(list[1]) then
+			return list[1]
+		end
+	end
+	local lines = {}
+	for _,info in (if #found > 0 then found else list) do
+		table.insert(lines,Instances.Describe(info))
+	end
+	error((if not asked then "Pass instance to say which Blender is yours"
+		elseif #found > 1 then "Several Blenders match, maybe other agents'. Pass the instance of yours"
+		else "No open Blender matches") .. ". Open:\n" .. table.concat(lines,"\n"),0)
+end
+
+Command("connect","Connect to a Blender and (by default) wait until its scene has synced. args: { instance?, session?, port?, file?, path?, wait = true, timeout = 45 }. instance is the only one that's always unique. With none of them it reuses this Studio window's last Blender, or the only window the user has open. share = true connects to a Blender that another Studio window previews; switch = true leaves another agent's Blender that this window previews.",function(args)
 	Instances.Scan()
 	local list = Instances.List
 	if #list == 0 then
 		error(Instances.LastError and `Couldn't reach Blender: {Instances.LastError}` or "No Blender windows found. Open Blender with the BlenderBridge add-on enabled (server started).",0)
 	end
-	local pick
-	for _,info in list do
-		if (args.instance and info.instance == tostring(args.instance))
-			or (args.session and info.session == tostring(args.session))
-			or (args.port and info.port == tonumber(args.port))
-			or (args.path and info.path == tostring(args.path))
-			or (args.file and string.lower(info.file) == string.lower(tostring(args.file))) then
-			pick = info
-			break
+	local pick = PickBlender(args,list)
+	if not Instances.IsCurrent(pick) then
+		if Bridge.Uploading then
+			error("An upload is running; wait for it before switching Blender windows",0)
 		end
-	end
-	if not pick and (args.instance or args.session or args.port or args.path or args.file) then
-		error("No Blender window matches. Open windows: " .. HttpService:JSONEncode(list),0)
-	end
-	if not pick then
-		local last = Settings.Get("lastInstance")
-		for _,info in list do
-			if info.instance == last then
-				pick = info
-			end
+		local now = Connection.Target
+		local owner = if Connection.State == "Connected" then Instances.Owner(now) else nil
+		if owner and owner ~= Instances.Owner(pick) and args.switch ~= true then
+			error(`This Studio window ({game.Name}) previews another agent's Blender{if (now.project or "") ~= "" then `, for project {now.project}` else ""}. Check that you have the right studio_id. If the user wants this window switched, pass switch = true`,0)
 		end
-		if not pick and #list == 1 then
-			pick = list[1]
+		if pick.clients > 0 and args.share ~= true and not (now and now.instance == pick.instance) then
+			error(`Another Studio window already previews that Blender: {Instances.Describe(pick)}. If it is yours and both should show it, pass share = true`,0)
 		end
-		if not pick then
-			error("Several Blender windows are open; pass session, port, file, path or instance. Open windows: " .. HttpService:JSONEncode(list),0)
-		end
-	end
-	if Bridge.Uploading and not Instances.IsCurrent(pick) then
-		error("An upload is running; wait for it before switching Blender windows",0)
 	end
 	Instances.ConnectTo(pick)
 	if args.wait == false then
@@ -992,7 +1028,7 @@ Command("history","Past uploads saved with the plugin (newest first). args: { li
 	return { total = #History.Entries,entries = out }
 end)
 
-Command("settings","Read settings, or change them with args { set = { key = value } }. Keys/types come from the defaults; unknown keys are rejected.",function(args)
+Command("settings","Read settings, or change them with args { set = { key = value } }. They're saved for this place only, except host, port and token. Unknown keys are rejected.",function(args)
 	local changed = {}
 	if type(args.set) == "table" then
 		for key,value in args.set do
@@ -1010,7 +1046,7 @@ Command("settings","Read settings, or change them with args { set = { key = valu
 			changed[key] = if key == "token" then Settings.Public().token else value
 		end
 	end
-	return { settings = Settings.Public(),defaults = Settings.Defaults,changed = changed }
+	return if next(changed) then { changed = changed } else { settings = Settings.Public() }
 end)
 
 Command("log","Recent plugin log lines. args: { n = 30 }",function(args)
@@ -1645,8 +1681,14 @@ local function OnRaw(text)
 			end
 		end
 	elseif t == "hello" then
+		if not Instances.Connected(h) then
+			Bridge.Log("Another Blender has taken that port; looking for the right one")
+			Connection.Wait(Connection.Target)
+			Instances.Refresh()
+			return
+		end
 		Bridge.Blender = h
-		Instances.Connected(h)
+		AssetIds.SetSource(`{h.instance or ""}|{h.path or ""}`)
 		Bridge.Log(`Connected to Blender {h.version} ({if h.session and h.session ~= "" then `session {h.session}, ` else ""}{h.file})`)
 		SendHello()
 		FlushMeta()
@@ -1668,6 +1710,9 @@ local function OnRaw(text)
 	elseif t == "flushed" then
 		FlushSeen,FlushLive = tonumber(h.id) or FlushSeen,h.live ~= false
 	elseif t == "ids" then
+		if h.path then
+			AssetIds.SetSource(`{Bridge.Blender.instance or ""}|{h.path}`)
+		end
 		AssetIds.Seed("mesh",h.meshes)
 		AssetIds.Seed("image",h.textures)
 		AssetIds.SeedAnims(h.anims)
@@ -2331,11 +2376,13 @@ return Connection
 				<Content name="LinkedSource"><null/></Content>
 				<ProtectedString name="Source"><![CDATA[local HttpService = game:GetService("HttpService")
 
+local Settings = require(script.Parent.Settings)
 local Signal = require(script.Parent.Signal)
 
 local History = {}
 
-local KEY = "BlenderBridge_UploadHistory"
+local NAME = "UploadHistory"
+local OLD_KEY = "BlenderBridge_UploadHistory"  -- one list for every place, until 2.3
 local MAX_ENTRIES = 200
 local MAX_BYTES = 900 * 1024
 
@@ -2353,9 +2400,10 @@ local function Save()
 		encoded = HttpService:JSONEncode(History.Entries)
 	end
 	History.Bytes = #encoded
-	if Plugin then
+	local key = Settings.PlaceKey(NAME)
+	if Plugin and key then
 		pcall(function()
-			Plugin:SetSetting(KEY,encoded)
+			Plugin:SetSetting(key,encoded)
 		end)
 	end
 	History.Changed:Fire()
@@ -2364,7 +2412,8 @@ end
 function History.Init(p)
 	Plugin = p
 	local ok,raw = pcall(function()
-		return p:GetSetting(KEY)
+		local key = Settings.PlaceKey(NAME)
+		return key and p:GetSetting(key) or p:GetSetting(OLD_KEY)
 	end)
 	if ok and type(raw) == "string" then
 		local okDecode,data = pcall(HttpService.JSONDecode,HttpService,raw)
@@ -2608,7 +2657,7 @@ return ImageDecode
 				<Content name="LinkedSource"><null/></Content>
 				<ProtectedString name="Source"><![CDATA[return {
 	NAME = "Blender Bridge",
-	VERSION = "2.3-agent",
+	VERSION = "2.4-agent",
 	ICON = "rbxassetid://106310079359588",
 }
 ]]></ProtectedString>
@@ -2632,7 +2681,9 @@ local Signal = require(script.Parent.Signal)
 
 local Instances = {}
 
-Instances.PORT_RANGE = 8
+-- Where a Blender may listen: 8 ports from the port setting, then 8 from each of these. The add-on has the same list
+local PORT_RANGE = 8
+local OTHER_PORTS = { 28580,38580 }
 
 
 Instances.List = {}
@@ -2675,6 +2726,7 @@ local function Probe(port)
 		port = tonumber(data.port) or port,
 		instance = tostring(data.instance or ""),
 		session = tostring(data.session or ""),
+		project = tostring(data.project or ""),
 		file = tostring(data.file or "untitled.blend"),
 		path = tostring(data.path or ""),
 		version = tostring(data.version or "?"),
@@ -2690,13 +2742,18 @@ function Instances.Scan()
 	Instances.Scanning = true
 	LastScan = os.clock()
 	Instances.Changed:Fire()
-	local base = Settings.Get("port")
 	Blocked = nil
+	local ports = {}
+	for _,first in { Settings.Get("port"),table.unpack(OTHER_PORTS) } do
+		for port = first,first + PORT_RANGE - 1 do
+			table.insert(ports,port)
+		end
+	end
 	local found = {}
-	local pending = Instances.PORT_RANGE
-	for i = 0,Instances.PORT_RANGE - 1 do
+	local pending = #ports
+	for i,port in ports do
 		task.spawn(function()
-			found[i + 1] = Probe(base + i)
+			found[i] = Probe(port)
 			pending -= 1
 		end)
 	end
@@ -2705,7 +2762,7 @@ function Instances.Scan()
 		task.wait(0.05)
 	end
 	local list = {}
-	for i = 1,Instances.PORT_RANGE do
+	for i = 1,#ports do
 		if found[i] then
 			table.insert(list,found[i])
 		end
@@ -2723,17 +2780,40 @@ function Instances.Refresh()
 end
 
 --[[ Connecting ]]
-local function Match(instance,path)
-	if instance and instance ~= "" then
+-- The agent chat that runs this Blender (they share the number in front of the instance), or nil for a window the user opened
+function Instances.Owner(info)
+	return if info and info.instance then string.match(info.instance,"^(%d+)%-") else nil
+end
+
+function Instances.Describe(info)
+	local out = { `instance "{info.instance}"` }
+	if info.session ~= "" then
+		table.insert(out,`session {info.session}`)
+	end
+	if info.project ~= "" then
+		table.insert(out,`project {info.project}`)
+	end
+	table.insert(out,info.file)
+	table.insert(out,`port {info.port}`)
+	if info.clients > 0 and not Instances.IsCurrent(info) then
+		table.insert(out,"in use by another Studio window")
+	end
+	return table.concat(out,", ")
+end
+
+local function Match(target)
+	if (target.instance or "") ~= "" then
 		for _,info in Instances.List do
-			if info.instance == instance then
+			if info.instance == target.instance then
 				return info
 			end
 		end
 	end
-	if path and path ~= "" then
+	-- The user may have closed Blender and opened the file again. An agent's Blender keeps its instance when it restarts, so
+	-- another one with the same file belongs to another chat
+	if (target.path or "") ~= "" and not Instances.Owner(target) then
 		for _,info in Instances.List do
-			if info.path == path then
+			if info.path == target.path and not Instances.Owner(info) then
 				return info
 			end
 		end
@@ -2742,7 +2822,7 @@ local function Match(instance,path)
 end
 
 local function TargetOf(info)
-	return { port = info.port,instance = info.instance,path = info.path,session = info.session,file = info.file }
+	return { port = info.port,instance = info.instance,path = info.path,session = info.session,project = info.project,file = info.file }
 end
 
 function Instances.IsCurrent(info)
@@ -2751,8 +2831,6 @@ function Instances.IsCurrent(info)
 end
 
 function Instances.ConnectTo(info)
-	Settings.Set("lastInstance",info.instance)
-	Settings.Set("lastPath",info.path)
 	if Instances.IsCurrent(info) and (Connection.State == "Connected" or Connection.State == "Connecting") then
 		return
 	end
@@ -2762,21 +2840,20 @@ function Instances.ConnectTo(info)
 	Connection.Connect(TargetOf(info))
 end
 
+-- False if a different Blender answered: ports are reused, so the one we wanted may have closed since the last scan
 function Instances.Connected(hello)
 	local t = Connection.Target
+	if t and (t.instance or "") ~= "" and hello.instance and hello.instance ~= t.instance then
+		return false
+	end
 	local port = tonumber(hello.port) or (if t then t.port else Settings.Get("port"))
-	Connection.Target = { port = port,instance = hello.instance,path = hello.path,session = hello.session,file = hello.file }
-	if hello.instance then
-		Settings.Set("lastInstance",hello.instance)
-	end
-	if hello.path then
-		Settings.Set("lastPath",hello.path)
-	end
+	Connection.Target = { port = port,instance = hello.instance,path = hello.path,session = hello.session,project = hello.project,file = hello.file }
+	return true
 end
 
 Connection.Resolve = function()
 	local t = Connection.Target
-	local found = if t then Match(t.instance,t.path) else nil
+	local found = if t then Match(t) else nil
 	if not found and (not t or ((t.instance or "") == "" and (t.path or "") == "")) and #Instances.List == 1 then
 		found = Instances.List[1]
 	end
@@ -2785,7 +2862,7 @@ end
 
 function Instances.Tick()
 	local waiting = Connection.IsWanted() and Connection.State ~= "Connected"
-	local every = if waiting then 3 elseif Connection.State == "Connected" then 8 else 4
+	local every = if waiting then 5 elseif Connection.State == "Connected" then 8 else 4
 	if (waiting or Instances.Visible) and os.clock() - LastScan > every then
 		Instances.Refresh()
 	end
@@ -3973,8 +4050,6 @@ Settings.Defaults = {
 	uploadReplace = true,
 	uploadTextures = true,
 	uploadOffset = "0, 20, 0",
-	lastInstance = "",
-	lastPath = "",
 	greyboxParts = false,
 	cameraLive = false,
 	cameraViewport = false,
@@ -3984,19 +4059,38 @@ Settings.Defaults = {
 Settings.Values = table.clone(Settings.Defaults)
 Settings.Changed = Signal.new()
 
+-- How to reach Blender is the same for every place. The rest is saved for one place, so games that are worked on at the
+-- same time don't change each other's settings, such as the group that uploads go to
+local EVERYWHERE = { host = true,port = true,token = true }
+
 local Plugin = nil
 
+-- Where something is saved for the open place, or nil if the place has no id yet: then it lasts until Studio closes
+function Settings.PlaceKey(name)
+	return if game.PlaceId ~= 0 then `{PREFIX}{name}@{game.PlaceId}` else nil
+end
+
+local function SaveKey(key)
+	return if EVERYWHERE[key] then PREFIX .. key else Settings.PlaceKey(key)
+end
+
 --[[ Plugin Save/Load ]]
-function Settings.Init(p)
-	Plugin = p
+local function Load()
 	for key,default in Settings.Defaults do
+		local name = SaveKey(key)
 		local ok,v = pcall(function()
-			return p:GetSetting(PREFIX .. key)
+			return if name then Plugin:GetSetting(name) else nil
 		end)
 		if ok and v ~= nil and typeof(v) == typeof(default) then
 			Settings.Values[key] = v
 		end
 	end
+end
+
+function Settings.Init(p)
+	Plugin = p
+	Load()
+	game:GetPropertyChangedSignal("PlaceId"):Connect(Load)
 end
 
 function Settings.Get(key)
@@ -4008,9 +4102,10 @@ function Settings.Set(key,value)
 		return
 	end
 	Settings.Values[key] = value
-	if Plugin then
+	local name = SaveKey(key)
+	if Plugin and name then
 		pcall(function()
-			Plugin:SetSetting(PREFIX .. key,value)
+			Plugin:SetSetting(name,value)
 		end)
 	end
 	Settings.Changed:Fire(key,value)
@@ -4470,7 +4565,7 @@ local Upload = require(script.Parent.Upload)
 
 local UI = {}
 
-local Widget,Status,Detail,Stats,Log,ConnectButton
+local Widget,Status,Detail,Stats,Log,ConnectButton,Choices
 
 local C = {
 	bg = Color3.fromHex("1b1f24"),
@@ -4530,29 +4625,46 @@ function UI.Build(plugin)
 	Detail = Text(root,2,12,C.muted)
 	Stats = Text(root,3,12,C.muted)
 
-	ConnectButton = New("TextButton",{
-		LayoutOrder = 4,
-		Size = UDim2.new(1,0,0,28),
-		BackgroundColor3 = C.panel,
-		TextColor3 = C.text,
-		Font = Enum.Font.GothamMedium,
-		TextSize = 13,
-		AutoButtonColor = true,
-		Text = "Connect",
-	},root)
-	New("UICorner",{ CornerRadius = UDim.new(0,6) },ConnectButton)
+	local function Button(parent,order,text)
+		local b = New("TextButton",{
+			LayoutOrder = order,
+			Size = UDim2.new(1,0,0,28),
+			BackgroundColor3 = C.panel,
+			TextColor3 = C.text,
+			Font = Enum.Font.GothamMedium,
+			TextSize = 13,
+			TextTruncate = Enum.TextTruncate.AtEnd,
+			AutoButtonColor = true,
+			Text = text,
+		},parent)
+		New("UICorner",{ CornerRadius = UDim.new(0,6) },b)
+		return b
+	end
+	ConnectButton = Button(root,4,"Connect")
+	-- One button for each Blender, when there are several
+	Choices = New("Frame",{ BackgroundTransparency = 1,Size = UDim2.new(1,0,0,0),AutomaticSize = Enum.AutomaticSize.Y,LayoutOrder = 5,Visible = false },root)
+	New("UIListLayout",{ Padding = UDim.new(0,4),SortOrder = Enum.SortOrder.LayoutOrder },Choices)
 	ConnectButton.Activated:Connect(function()
 		if Connection.State == "Disconnected" then
 			task.spawn(function()
 				Instances.Scan()
-				local pick = Instances.List[1]
-				if #Instances.List > 1 then
-					Bridge.Log("Several Blender windows are open; connecting to the first. Agents should call connect with a session, file or port.")
+				for _,old in Choices:GetChildren() do
+					if old:IsA("TextButton") then
+						old:Destroy()
+					end
 				end
-				if pick then
-					Instances.ConnectTo(pick)
-				else
+				if #Instances.List == 0 then
 					Bridge.Log("No Blender windows found")
+				elseif #Instances.List == 1 then
+					Instances.ConnectTo(Instances.List[1])
+				else
+					for i,info in Instances.List do
+						local who = if info.project ~= "" then info.project elseif info.session ~= "" then info.session else "Blender window"
+						Button(Choices,i,`{who} · {info.file}{if info.clients > 0 then " · in use" else ""}`).Activated:Connect(function()
+							Instances.ConnectTo(info)
+						end)
+					end
+					Choices.Visible = true
 				end
 			end)
 		else
@@ -4560,10 +4672,10 @@ function UI.Build(plugin)
 		end
 	end)
 
-	local hint = Text(root,5,11,C.muted,Enum.Font.Code)
+	local hint = Text(root,6,11,C.muted,Enum.Font.Code)
 	hint.Text = 'Agent API: game.CoreGui.BlenderBridgeAgent.Call:Invoke("help")'
 
-	Log = Text(root,6,11,C.muted,Enum.Font.Code)
+	Log = Text(root,7,11,C.muted,Enum.Font.Code)
 
 	return Widget
 end
@@ -4592,6 +4704,7 @@ function UI.Refresh()
 	Stats.Text = string.format("%d objects · %s tris · %d pending · queue %d%s%s",n,tostring(tris),pending,Bridge.Queued(),
 		if Bridge.Busy then " · building" else "",if Upload.Busy then " · uploading" else "")
 	ConnectButton.Text = if st == "Disconnected" then "Connect" else "Disconnect"
+	Choices.Visible = Choices.Visible and st == "Disconnected"
 	local tail = {}
 	for i = math.max(1,#Bridge.Lines - 7),#Bridge.Lines do
 		table.insert(tail,Bridge.Lines[i])

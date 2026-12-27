@@ -181,7 +181,8 @@ pub fn tune(pool: &Pool, ctx: &Ctx, main: &crate::blender::Blender, a: &Map<Stri
     main.call(ctx, "save_copy", json!({"file": base}), 120.0)?;
     ctx.progress("Starting Blenders");
     let setup = json!({"base": base, "script": script, "reference": get("reference"), "target": get("target"), "flat": get("flat")});
-    let ready: Vec<Res<Loan>> = spread(at_once(), |_| {
+    let share = Share::take(at_once());
+    let ready: Vec<Res<Loan>> = spread(share.size(), share.size(), |_| {
         let b = pool.borrow()?;
         b.call(ctx, "tune_setup", setup.clone(), 120.0)?;
         Ok(b)
@@ -260,7 +261,7 @@ pub fn tune(pool: &Pool, ctx: &Ctx, main: &crate::blender::Blender, a: &Map<Stri
         return say("Cancelled");
     }
     let mut out = main.call(ctx, "run", json!({"code": script, "params": values(&best.1), "label": "tune"}), 180.0)?;
-    let mut lines = vec![format!("Tried {} versions in {took:.0} s on {} Blenders. Score {} -> {:.3}", tried.into_inner(), at_once(), if first.is_finite() { format!("{first:.3}") } else { "failed".into() }, best.0)];
+    let mut lines = vec![format!("Tried {} versions in {took:.0} s on {} Blenders{}. Score {} -> {:.3}", tried.into_inner(), share.size(), share.note(), if first.is_finite() { format!("{first:.3}") } else { "failed".into() }, best.0)];
     for (p, x) in ps.iter().zip(&best.1) {
         let edge = if *x < 0.01 { " (at the low end: try a lower one)" } else if *x > 0.99 { " (at the high end: try a higher one)" } else { "" };
         lines.push(format!("  {} = {}{edge}", p.name, p.at(*x)));

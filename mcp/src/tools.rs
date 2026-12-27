@@ -11,7 +11,8 @@ type Args = Map<String, Value>;
 
 pub const INSTRUCTIONS: &str = "Blender for building Roblox models. It runs without a window; use look to see. When the user wants you in the Blender they have open, or asks about what they selected there, pass session=user everywhere. 1 unit = 1 stud, Z up, front is -Y.
 Work in this order: plan the parts and how they connect; block out with bl helpers in one script and pass look; compare with the reference or request and fix the largest error first; details and materials; check until clean; save.
-Trust check over pictures for gaps and contact. With a reference picture, put the proportions in P and let tune find them instead of adjusting by eye. If a shape could go several ways, use variants. Join static parts into one object with one material, origin at the bottom (bl.pivot).";
+Trust check over pictures for gaps and contact. With a reference picture, put the proportions in P and let tune find them instead of adjusting by eye. If a shape could go several ways, use variants. Spend triangles only on what is seen: leave out sides that never show, model small or flat details as texture, and let bl choose how round things are (don't pass sides) unless they're seen up close. \
+Finish: join static parts into one object, bl.trim, bl.smooth, origin at the bottom (bl.pivot), bake to one material.";
 
 /// name, only reads, description, arguments, required ones
 type Tool = (&'static str, bool, String, Value, &'static [&'static str]);
@@ -35,7 +36,7 @@ pub fn tools() -> &'static Vec<Tool> {
               Ready to use: bpy, bmesh, math, np, Vector, Matrix and bl, helpers that place parts correctly without rotation math:\n\
               bl.box(name, size, at, anchor, mat) cylinder sphere lathe(profile) extrude(outline, depth, plane) beam(a, b, width) rod(a, b, radius) tube(points, radius)\n\
               bl.attach(ob, to, side, overlap) ground bounds rotate ring(ob, count) copy mirror pivot\n\
-              bl.bevel cut fuse join smooth clean decimate apply\n\
+              bl.bevel cut fuse join trim smooth clean decimate apply\n\
               bl.material(name, '#rrggbb', rough, metal) texture(id, tile) paint unwrap bake(ob, size, maps)\n\
               Signatures: api 'bl'. Variables don't last between calls; get objects from bpy.data.objects. Pass look to see the result in the same call.".into(),
              json!({"code": s, "file": {"type": "string", "description": "A .py file to run instead of code"}, "look": {"description": "true, or arguments for look", "anyOf": [yes, {"type": "object"}]},
@@ -46,7 +47,7 @@ pub fn tools() -> &'static Vec<Tool> {
                 "focus": {"type": "array", "items": num, "description": "Point to look at, for close-ups with radius"}, "radius": {"type": "number", "description": "How much to show around focus"},
                 "frames": {"type": "array", "items": {"type": "integer"}, "description": "Animation frames to show instead of angles"}, "session": session}), &[]),
             ("check", true, "Measure what pictures hide: parts that float or don't touch (and how far to move them), flickering overlapping faces, holes, inside-out meshes, and what Roblox can't use \
-              (over 20,000 triangles, several materials, procedural textures, missing UVs). Run it before calling a model finished.".into(),
+              (over 20,000 triangles, several materials, procedural textures, missing UVs), and how many triangles nobody would miss. Run it before calling a model finished.".into(),
              json!({"target": target, "session": session}), &[]),
             ("compare", true, "Score the model's outline against reference pictures with a plain or transparent background, and say at which heights it is too wide or narrow. Returns reference, model and overlay side by side.".into(),
              json!({"reference": reference, "target": target, "view": {"description": "Side a single picture shows, default front", "anyOf": view["anyOf"]},
@@ -66,7 +67,7 @@ pub fn tools() -> &'static Vec<Tool> {
              json!({"query": s, "session": session}), &["query"]),
             ("session", false, "Manage Blenders and files. list; new (session=name, optional path; studio=true to preview in Roblox Studio); open or save (.blend path); import or export (path ending in .glb, .fbx, .obj or .stl, optional target); \
               undo (number=steps); adopt (number=variant); merge (source=session: copy its objects here); show (open a copy in a normal window for the user); restart; close. \
-              Give each subagent its own session so they can build parts at the same time, then merge them. main previews in Roblox Studio through BlenderBridge.".into(),
+              Give each subagent its own session so they can build parts at the same time, then merge them.".into(),
              json!({"action": {"type": "string", "enum": ["list", "new", "open", "save", "import", "export", "undo", "adopt", "merge", "show", "restart", "close"]}, "session": session, "path": s, "target": target,
                 "number": {"type": "integer"}, "source": s, "overwrite": yes, "studio": yes}), &["action"]),
         ]
@@ -160,7 +161,14 @@ fn on(pool: &Pool, ctx: &Ctx, tool: &str, mut a: Args, limit: f64) -> Res<Value>
             pool.get(&name)?;
             say(format!("Blender crashed and was restarted from the last undo point, so the last change is gone. Try it a different way.\n{}", why.chars().rev().take(500).collect::<Vec<_>>().into_iter().rev().collect::<String>()))
         }
-        r => r,
+        Ok(mut out) => {
+            let news = b.news();
+            if !news.is_empty() {
+                out["text"] = format!("{}{news}", text(&out)).into();
+            }
+            Ok(out)
+        }
+        e => e,
     }
 }
 
@@ -208,7 +216,9 @@ fn variants(pool: &Pool, ctx: &Ctx, a: &Args) -> Res<Value> {
         std::fs::copy(seen["images"][0].as_str().unwrap_or_default(), &pic)?;
         Ok((file, json!(pic), info))
     };
-    let done = spread(scripts.len(), one);
+    let share = Share::take(scripts.len());
+    let done = spread(share.size(), scripts.len(), one);
+    drop(share);
     let (mut lines, mut files, mut pics) = (vec![], std::collections::HashMap::new(), vec![]);
     for (i, d) in done.iter().enumerate() {
         let body = match d {
@@ -257,8 +267,8 @@ fn session(pool: &Pool, ctx: &Ctx, a: Args) -> Res<Value> {
                 if let Some(v) = hello["version"].as_str() {
                     line += &format!(", Blender {v}");
                 }
-                if let Some(p) = hello["studioPort"].as_u64() {
-                    line += &format!(", Studio can connect on port {p}");
+                if let Some(s) = b.studio() {
+                    line += &format!(", in Studio: connect {{ {s} }}");
                 }
                 if !b.path().is_empty() {
                     line += &format!(", {}", b.path());

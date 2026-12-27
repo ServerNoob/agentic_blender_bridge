@@ -92,6 +92,15 @@ pub fn folder() -> &'static Path {
     })
 }
 
+/// The name of the folder this chat works in, so the user and other agents can tell its Blenders from theirs
+pub fn project() -> String {
+    let dir = std::env::var_os("CLAUDE_PROJECT_DIR").map(PathBuf::from).or_else(|| std::env::current_dir().ok()).unwrap_or_default();
+    if Some(dir.as_path()) == home().parent() {
+        return String::new();
+    }
+    dir.file_name().unwrap_or_default().to_string_lossy().into_owned()
+}
+
 pub fn number() -> u64 {
     static N: AtomicU64 = AtomicU64::new(0);
     N.fetch_add(1, Ordering::Relaxed) + 1
@@ -159,9 +168,45 @@ pub fn at_once() -> usize {
     })
 }
 
+/// The Blenders this call may keep busy. Every chat runs its own server, so they share out at_once() through locked files:
+/// the system unlocks those of a server that is killed
+pub struct Share(Vec<std::fs::File>, usize);
+
+impl Share {
+    pub fn take(most: usize) -> Self {
+        Self::of(&home().join("busy"), most)
+    }
+
+    fn of(dir: &Path, most: usize) -> Self {
+        let _ = std::fs::create_dir_all(dir);
+        let open = |i| std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(dir.join(format!("{i}.lock"))).ok();
+        Share((0..at_once()).filter_map(open).filter(|f| f.try_lock().is_ok()).take(most).collect(), most.min(at_once()))
+    }
+
+    /// At least one, so nobody has to wait for another chat
+    pub fn size(&self) -> usize {
+        self.0.len().max(1)
+    }
+
+    pub fn note(&self) -> &'static str {
+        if self.size() < self.1 { " (other chats are using the rest)" } else { "" }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chats_share_the_blenders() {
+        let dir = folder().join("busy test");
+        let first = Share::of(&dir, 99);
+        assert_eq!((first.size(), first.note()), (at_once(), ""));
+        let second = Share::of(&dir, 99);
+        assert_eq!((second.size(), second.0.len()), (1, 0));
+        drop(first);
+        assert_eq!(Share::of(&dir, 99).size(), at_once());
+    }
 
     #[test]
     fn base64_matches_the_standard() {

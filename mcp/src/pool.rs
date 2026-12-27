@@ -170,12 +170,12 @@ fn revive(old: &Blender) -> Res<Arc<Blender>> {
     Ok(Arc::new(new))
 }
 
-/// Runs jobs 0..count on spare Blenders, a few at a time, and returns the results in order
-pub fn spread<T: Send>(count: usize, job: impl Fn(usize) -> T + Sync) -> Vec<T> {
+/// Runs jobs 0..count on spare Blenders, `wide` at a time, and returns the results in order
+pub fn spread<T: Send>(wide: usize, count: usize, job: impl Fn(usize) -> T + Sync) -> Vec<T> {
     let next = std::sync::atomic::AtomicUsize::new(0);
     let done: Mutex<Vec<(usize, T)>> = Mutex::default();
     std::thread::scope(|s| {
-        for _ in 0..at_once().min(count) {
+        for _ in 0..wide.min(count) {
             s.spawn(|| loop {
                 let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 if i >= count {
