@@ -151,11 +151,17 @@ def cancel(m):
 def crash(m):
     m.ok("run", code="bl.box('First',(1,1,1))")
     m.ok("run", code="bl.box('Second',(1,1,1),(3,0,0))")
-    m.bad("run", "Blender crashed and was restarted", code="import os; os._exit(3)" if os.name == "nt" else "import os, signal; os.kill(os.getpid(), signal.SIGSEGV)")
+    m.bad("run", "Blender crashed and was restarted", code="import os; os._exit(3)" if os.name == "nt" else "import signal; signal.raise_signal(signal.SIGSEGV)")  # in this thread, so the script can't finish first
     m.ok("inspect", "First", "Second")
     m.ok("session", "First", "Second", action="restart")
     m.ok("run", code="bl.box('Third',(1,1,1),(6,0,0))")
     m.ok("session", "First", "Second", "Third", action="restart")
+    # -- Dies between two calls: nothing may run on the older scene before the agent knows
+    m.ok("run", "+ Lost", code="bl.box('Lost',(1,1,1),(9,0,0))\nimport os, threading; threading.Timer(0.5, lambda: os._exit(3)).start()")
+    time.sleep(2)
+    m.bad("run", "Blender quit after the last call", "Nothing was done", code="bl.box('Next',(1,1,1),(12,0,0))")
+    text = m.ok("inspect", "Third")
+    assert "Next" not in text and "Lost" not in text, text
 
 
 def sessions(m):
@@ -329,7 +335,8 @@ def chats(m):
         kart.ok("session", "Saved", action="save", overwrite=True)
         kart.ok("session", "Saved", action="save")
         # -- They share out the computer
-        search = {"script": "bl.box('B',(P['a'],1,1),(5,0,0)); score=-(P['a']-2)**2", "params": {"a": [0.5, 5]}}
+        # -- Slow on purpose: otherwise the first search finds its answer and ends before the second starts
+        search = {"script": "import time; time.sleep(0.5); bl.box('B',(P['a'],1,1),(5,0,0)); score=-(P['a']-2)**2", "params": {"a": [0.5, 5]}}
         n, q = kart.post("tools/call", {"name": "tune", "arguments": {**search, "seconds": 9}})
         time.sleep(3)
         farm.ok("tune", "on 1 Blenders (other chats are using the rest)", seconds=3, **search)

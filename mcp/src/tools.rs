@@ -131,7 +131,7 @@ pub fn handle(pool: &Pool, ctx: &Ctx, name: &str, mut a: Args) -> Res<Value> {
         }
         "variants" => variants(pool, ctx, &a),
         "tune" => {
-            let main = pool.get(session_of(&a))?;
+            let main = ready(pool, session_of(&a))?;
             crate::tune::tune(pool, ctx, &main, &a)
         }
         "session" => session(pool, ctx, a),
@@ -147,11 +147,21 @@ fn seconds(a: &Args, key: &str) -> f64 {
     a.get(key).and_then(Value::as_f64).unwrap_or(60.0).clamp(1.0, 3600.0)
 }
 
+/// The session's Blender. If it died since the last call, it's brought back, but the agent has to know before it goes on
+fn ready(pool: &Pool, name: &str) -> Res<std::sync::Arc<Blender>> {
+    let died = pool.list().iter().any(|(n, b)| n == name && !b.is_live() && !b.alive());
+    let b = pool.get(name)?;
+    if died {
+        return say("Blender quit after the last call and was restarted from the last undo point, so the last change may be gone. Nothing was done now: inspect the scene, then go on");
+    }
+    Ok(b)
+}
+
 /// Runs a tool in the session the call names, and brings a crashed Blender back
 fn on(pool: &Pool, ctx: &Ctx, tool: &str, mut a: Args, limit: f64) -> Res<Value> {
     let name = session_of(&a).to_string();
     a.remove("session");
-    let b = pool.get(&name)?;
+    let b = ready(pool, &name)?;
     match b.call(ctx, tool, a.into(), limit) {
         Err(Fail::Crash) => {
             if b.is_live() {
@@ -174,7 +184,7 @@ fn on(pool: &Pool, ctx: &Ctx, tool: &str, mut a: Args, limit: f64) -> Res<Value>
 
 fn variants(pool: &Pool, ctx: &Ctx, a: &Args) -> Res<Value> {
     let name = session_of(a);
-    let main = pool.get(name)?;
+    let main = ready(pool, name)?;
     let scripts: Vec<&str> = a["scripts"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
     if !(2..=12).contains(&scripts.len()) {
         return say("Pass 2 to 12 scripts");
@@ -303,7 +313,7 @@ fn session(pool: &Pool, ctx: &Ctx, a: Args) -> Res<Value> {
         "merge" => {
             let source = a.get("source").and_then(Value::as_str).filter(|s| *s != name).ok_or(Fail::Say("Pass source: the session to take objects from".into()))?;
             let file = folder().join(format!("part{}.blend", number()));
-            pool.get(source)?.call(ctx, "save_copy", json!({"file": file}), 180.0)?;
+            ready(pool, source)?.call(ctx, "save_copy", json!({"file": file}), 180.0)?;
             let out = send("merge", json!({"file": file}));
             let _ = std::fs::remove_file(&file);
             out

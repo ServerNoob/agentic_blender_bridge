@@ -4,8 +4,8 @@
 set -e
 cd "$(dirname "$0")"
 name=blender-roblox-mcp
-# Keeps this computer's folder names out of the programs
-export RUSTFLAGS="--remap-path-prefix=$HOME/.cargo=cargo --remap-path-prefix=$PWD=mcp"
+# Keeps this computer's folder names out of the programs. \037 separates the flags, so folder names may have spaces
+export CARGO_ENCODED_RUSTFLAGS="$(printf '%s\037%s' "--remap-path-prefix=$HOME/.cargo=cargo" "--remap-path-prefix=$PWD=mcp")"
 export MACOSX_DEPLOYMENT_TARGET=11.0
 for target in aarch64-apple-darwin x86_64-apple-darwin x86_64-pc-windows-gnu; do
 	cargo build --release --locked --target $target
