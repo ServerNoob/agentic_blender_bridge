@@ -13,7 +13,7 @@ use std::io::{BufRead, Write};
 use std::sync::{Arc, Mutex};
 use util::*;
 
-const VERSION: &str = env!("CARGO_PKG_VERSION");
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 const PROTOCOLS: [&str; 4] = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 const HELP: &str = "Gives AI agents their own Blenders. An MCP client starts it with no arguments.
 
@@ -132,7 +132,7 @@ fn doctor() -> i32 {
             println!("Pictures work ({shading})");
         }
         match hello["studioPort"].as_u64() {
-            Some(p) => println!("BlenderBridge add-on: on, port {p}"),
+            Some(p) => println!("BlenderBridge add-on: {}, on, port {p}", hello["addon"].as_str().unwrap_or("?")),
             None => println!("BlenderBridge add-on: not installed or not enabled, so no live preview in Roblox Studio. Everything else works"),
         }
         println!("Blenders at once on this computer: {}", at_once());

@@ -8,6 +8,7 @@ import time
 
 import bmesh
 import bpy
+import numpy as np
 from mathutils import Matrix, Vector
 from mathutils.bvhtree import BVHTree
 
@@ -396,22 +397,49 @@ def _buried(bm, size, solid):
     golden = math.pi * (3 - math.sqrt(5))
     sky = [Vector((math.sqrt(1 - z * z) * math.cos(golden * i), math.sqrt(1 - z * z) * math.sin(golden * i), z))
            for i, z in ((i, 0.99 - 0.95 * i / 71) for i in range(72))]
+    # -- All around at 3 and 10 degrees: how you see behind a sign that stands close to its wall
+    flat = [Vector((math.cos(a) * math.cos(e), math.sin(a) * math.cos(e), math.sin(e)))
+            for e in map(math.radians, (10, 3)) for a in (math.pi * i / 10 for i in range(20))]
     tiny = size * 2e-5
 
+    rays = 0
+
+    def blocks(normal, index, d):
+        return normal.dot(d) > 0 and solid[min(faces[index].material_index, len(solid) - 1)]
+
     def seen(p, d):
+        nonlocal rays
         for _ in range(64):
+            rays += 1
             hit, normal, index, _far = tree.ray_cast(p, d)
             if hit is None:
                 return True
-            if normal.dot(d) > 0 and solid[min(faces[index].material_index, len(solid) - 1)]:
+            if blocks(normal, index, d):
                 return False
             p = hit + d * tiny
         return False
 
+    def inside(p, ways):
+        """In the material of another part, not in the air between parts: every way out leaves one more part than it enters"""
+        nonlocal rays
+        for d in ways:
+            q, depth = p, 0
+            for _ in range(64):
+                rays += 1
+                hit, normal, index, _far = tree.ray_cast(q, d)
+                if hit is None:
+                    break
+                if solid[min(faces[index].material_index, len(solid) - 1)]:
+                    depth += 1 if normal.dot(d) > 0 else -1
+                q = hit + d * tiny
+            if depth < 1:
+                return False
+        return True
+
     corners = {}
     for t in bm.calc_loop_triangles():
         corners.setdefault(t[0].face, []).append([x.vert.co for x in t])
-    out = set()
+    maybe = []
     for f, tris in corners.items():
         n = f.normal
         turn = n.to_track_quat("Z", "Y")
@@ -421,7 +449,48 @@ def _buried(bm, size, solid):
             mid = (a + b + c) / 3
             spots += [mid] + [mid.lerp(x, 0.95) for x in (a, b, c, (a + b) / 2, (b + c) / 2, (c + a) / 2)]
         if not any(seen(p + n * tiny, d) for d in ways for p in spots):
+            maybe.append((f, tris, spots, [turn @ d for d in flat] + ways[::2]))
+
+    # -- These seem hidden. Before one goes, look closer: at more places, and from lower down. A single free ray proves nothing,
+    # -- as it can slip through the seam between two faces. The largest come first; what there's no time for stays
+    every = np.array([v.co for v in bm.verts] + [(e.verts[0].co + e.verts[1].co) / 2 for e in bm.edges]).reshape(-1, 3)
+    maybe.sort(key=lambda m: -m[0].calc_area())
+    out, rays = set(), 0
+    for f, tris, spots, ways in maybe:
+        n, few = f.normal, ways[::50]
+        # -- A small face isn't worth it: too little of it would show
+        small = max((p - q).length for t in tris for p in t for q in tris[0]) < size * 0.05
+        if rays > 6_000_000 and not small:
+            continue
+        air = [] if small else [p for p in (p + n * tiny for p in spots + _gaps(tris, n, every, size)) if not inside(p, few)]
+        if not any(seen(p, d) and seen(p, d + few[0] * 0.004) for p in air for d in ways):
             out.add(f)
+    return out
+
+
+def _gaps(tris, n, every, size):
+    """Places on a face where it may show between the things in front of it: in a grid, along the rim and beside their corners"""
+    out = []
+    for a, b, c in tris:
+        u, v, mid = b - a, c - a, (a + b + c) / 3
+        k = min(8, max(2, math.ceil(max(u.length, v.length, (c - b).length) / size * 16)))
+        out += [a + u * ((i + 0.5) / k) + v * ((j + 0.5) / k) for i in range(k) for j in range(k - i - 1)]
+        out += [p.lerp(mid, min(0.05, size * 0.001 / max((p - mid).length, 1e-9))) for q, r in ((a, b), (b, c), (c, a)) for p in (q.lerp(r, i / k) for i in range(k))]
+    a, up = np.array(tris[0][0]), np.array(n)
+    high = (every - a) @ up
+    front = high > size * 1e-6
+    if front.any():
+        near, high = every[front], high[front]
+        near = near - np.outer(high, up)
+        x = n.orthogonal().normalized()
+        x, y = np.array(x), np.array(n.cross(x))
+        # -- Just past each corner, both ways: one of them is in the gap
+        near = np.concatenate([near + (x * i + y * j) * size * 0.002 for i in (-1, 1) for j in (-1, 1)])
+        on = np.zeros(len(near), bool)
+        for a, b, c in tris:
+            on |= np.all([(near - np.array(p)) @ np.array(n.cross(q - p)) > 0 for p, q in ((a, b), (b, c), (c, a))], axis=0)
+        # -- What is closest to the face is what hides it
+        out += [Vector(p) for p in near[on][np.argsort(np.tile(high, 4)[on], kind="stable")[:80]]]
     return out
 
 

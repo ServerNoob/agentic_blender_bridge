@@ -278,6 +278,17 @@ def merge(file, prefix=""):
 
 # ---------------------------------------------------------------- run
 
+def addon_version():
+    """Of BlenderBridge, if it's on in this Blender"""
+    # -- Blender takes bl_info out of extensions, so from the manifest
+    file = next((m.__file__ for n, m in list(sys.modules.items()) if n.split(".")[-1] == "blender_bridge" and getattr(m, "__file__", None)), None)
+    try:
+        with open(os.path.join(os.path.dirname(file), "blender_manifest.toml"), encoding="utf-8") as f:
+            return re.search(r'^version = "(.+?)"', f.read(), re.M)[1]
+    except (OSError, TypeError):
+        return None
+
+
 def facts():
     dg = bpy.context.evaluated_depsgraph_get()
     out = {}
@@ -530,6 +541,9 @@ class Stage:
         r.resolution_x, r.resolution_y, r.resolution_percentage = width, height, 100
         r.image_settings.file_format = "PNG"
         r.image_settings.color_mode = "RGBA"
+        for k in dir(r):
+            if k.startswith("use_stamp"):
+                setattr(r, k, False)  # or the picture holds the path of the .blend, with the user's name in it
         sc.frame_set(src.frame_current)
         sc.view_settings.view_transform = "Standard"
         cam = bpy.data.cameras.new("_mcp_look")
@@ -546,7 +560,7 @@ class Stage:
             r.film_transparent = shading == "mask"
             sc.display.render_aa = "OFF" if shading == "mask" else "8"
         else:
-            r.engine = "BLENDER_EEVEE"
+            r.engine = "BLENDER_EEVEE" if bpy.app.version >= (5, 0) else "BLENDER_EEVEE_NEXT"
             sc.eevee.taa_render_samples = samples
         world = bpy.data.worlds.new("_mcp_look")
         self.temp.append((bpy.data.worlds, world))
@@ -806,10 +820,10 @@ def islands(ob, dg):
             if (new == label).all():
                 break
             label = new
-        part = label[same]
+        part = label[same][tri[:, 0]]
+        order = np.argsort(part, kind="stable")
         out = []
-        for p in np.unique(part[tri[:, 0]]):
-            t = tri[part[tri[:, 0]] == p]
+        for t in np.split(tri[order], np.nonzero(np.diff(part[order]))[0] + 1):
             used, idx = np.unique(t, return_inverse=True)
             out.append((co[used], idx.reshape(-1, 3)))
         return out
@@ -828,7 +842,7 @@ class Piece:
         self.bvh = BVHTree.FromPolygons(co.tolist(), tri.tolist(), all_triangles=True)
 
     def gap(self, other):
-        """Smallest distance between the surfaces (sampled) and where; 0 if they cross or one holds the other"""
+        """Smallest distance between the surfaces (sampled), and where on self and on other; 0 if they cross or one holds the other"""
         if self.bvh.overlap(other.bvh):
             return 0.0, None, None
         best = (math.inf, None, None)
@@ -837,7 +851,7 @@ class Piece:
             for p in a.co[::step]:
                 hit = b.bvh.find_nearest(Vector(p), best[0])
                 if hit[0] is not None and hit[3] < best[0]:
-                    best = (hit[3], Vector(p), hit[0])
+                    best = (hit[3], Vector(p), hit[0]) if a is self else (hit[3], hit[0], Vector(p))
         for a, b in ((self, other), (other, self)):
             if (a.lo >= b.lo).all() and (a.hi <= b.hi).all() and b.holds(a.co[0]):
                 return 0.0, None, None
@@ -852,6 +866,10 @@ class Piece:
             n += 1
             o = hit[0] + d * 1e-5
         return n % 2 == 1
+
+
+MOST_PIECES = 5000        # a few seconds
+MOST_AROUND = 200_000     # faces around what a script changed, as this runs after every script
 
 
 def problems(names=None, brief=False):
@@ -869,15 +887,16 @@ def problems(names=None, brief=False):
         for i, (co, tri) in enumerate(isl):
             pieces.append(Piece(o.name if len(isl) == 1 else f"{o.name} piece {i + 1}", co, tri, o))
         found += surface(o, dg)
-    if len(pieces) > 300:
-        found.append(f"{len(pieces)} separate pieces: contact and overlap not checked. Check fewer objects at once")
-    elif pieces:
-        # -- After a script only what changed is reported, but judged against everything visible
-        rest = [o for o in targets(None) if o.type == "MESH" and o not in obs] if brief else []
-        extra = [Piece(o.name, *x, o) for o in rest for x in islands(o, dg)] if len(rest) < 60 else []
-        if len(pieces) + len(extra) > 1:
-            found += contact(pieces, extra)
-            found += fighting(pieces + extra, len(pieces))
+    # -- After a script only what changed is reported, but judged against everything visible
+    rest = [o for o in targets(None) if o.type == "MESH" and o not in obs] if brief and pieces else []
+    extra = [Piece(o.name, *x, o) for o in rest for x in islands(o, dg)] if sum(len(o.data.polygons) for o in rest) <= MOST_AROUND else None
+    if extra is None or len(pieces) + len(extra) > MOST_PIECES:
+        why = f"{len(pieces)} separate pieces" if len(pieces) > MOST_PIECES else f"all that is around it, {len(rest)} objects"
+        # -- First, so it's never among what is cut off
+        found.insert(0, f"NOT CHECKED: floating parts and flicker, because of {why}. Use check with a smaller target (up to {MOST_PIECES} pieces)")
+    elif len(pieces) + len(extra) > 1:
+        found += contact(pieces, extra)
+        found += fighting(pieces + extra, len(pieces))
     limit = 8 if brief else 40
     return found[:limit] + ([f"... and {len(found) - limit} more (use check)"] if len(found) > limit else [])
 
@@ -925,33 +944,37 @@ def contact(pieces, extra=()):
             i = parent[i]
         return i
 
-    for i in range(n):
-        for j in range(i):
-            a, b = everything[i], everything[j]
-            if root(i) != root(j) and (a.lo - touch <= b.hi).all() and (b.lo - touch <= a.hi).all() and a.gap(b)[0] <= touch:
+    lo, hi = np.array([p.lo for p in everything]), np.array([p.hi for p in everything])
+    for i in range(1, n):
+        for j in np.nonzero(((lo[i] - touch <= hi[:i]) & (lo[:i] - touch <= hi[i])).all(1))[0]:
+            if root(i) != root(j) and everything[i].gap(everything[j])[0] <= touch:
                 parent[root(i)] = root(j)
+    group = np.array([root(i) for i in range(n)])
     groups = {}
-    for i in range(n):
-        groups.setdefault(root(i), []).append(everything[i])
+    for i, p in zip(group, everything):
+        groups.setdefault(i, []).append(p)
     if len(groups) < 2:
         return []
     floor = min(p.lo[2] for p in everything)
     stands = touch * 2
     main = max(groups.values(), key=lambda g: float(np.prod(np.max([p.hi for p in g], 0) - np.min([p.lo for p in g], 0) + 1e-6)))
     out, mine = [], {id(p) for p in pieces}
-    for g in groups.values():
+    for k, g in groups.items():
         low = min(p.lo[2] for p in g)
         if g is main or low - floor <= stands or abs(low) <= stands or not any(id(p) in mine for p in g):
             continue
-        gset = {id(p) for p in g}
-        best = (math.inf, None, None, None, None)
+        best = (math.inf, None, None, None)
         for a in g[:20]:
-            for b in everything:
-                if id(b) not in gset:
-                    d = a.gap(b)
+            # -- Their boxes are never further apart than they are, so the rest can be left out once those are
+            apart = np.linalg.norm(np.maximum(0, np.maximum(lo - a.hi, a.lo - hi)), axis=1)
+            for j in np.argsort(apart, kind="stable"):
+                if apart[j] >= best[0]:
+                    break
+                if group[j] != k:
+                    d = a.gap(everything[j])
                     if d[0] < best[0]:
-                        best = (*d, a, b)
-        dist, p, q, a, b = best
+                        best = (*d, everything[j])
+        dist, p, q, b = best
         names = ", ".join(dict.fromkeys(x.name for x in g[:4])) + (f" and {len(g) - 4} more" if len(g) > 4 else "")
         move = f" To touch, move it {fmt(q - p)}" if p is not None else ""
         out.append(f"Floating: {names} touches nothing. Nearest is {b.name}, {dist:.3g} away.{move}")
@@ -980,8 +1003,9 @@ def fighting(pieces, mine):
         axis = int(np.argmax(np.abs(key[:3])))
         flat = [i for i in range(3) if i != axis]
         ids = list(users)
-        for x in range(len(ids)):
-            for y in range(x):
+        lo, hi = (np.array([f([t.reshape(-1, 3) for t in users[i]], (0, 1))[flat] for i in ids]) for f in (np.min, np.max))
+        for x in range(1, len(ids)):
+            for y in np.nonzero(((lo[x] < hi[:x] - 1e-5) & (lo[:x] < hi[x] - 1e-5)).all(1))[0]:
                 one, two = pieces[ids[x]], pieces[ids[y]]
                 if ids[x] >= mine and ids[y] >= mine or one.plain and one.plain == two.plain:
                     continue

@@ -277,6 +277,9 @@ fn session(pool: &Pool, ctx: &Ctx, a: Args) -> Res<Value> {
                 if let Some(v) = hello["version"].as_str() {
                     line += &format!(", Blender {v}");
                 }
+                if let Some(v) = hello["addon"].as_str() {
+                    line += &format!(", BlenderBridge add-on {v}");
+                }
                 if let Some(s) = b.studio() {
                     line += &format!(", in Studio: connect {{ {s} }}");
                 }
@@ -292,7 +295,7 @@ fn session(pool: &Pool, ctx: &Ctx, a: Args) -> Res<Value> {
             for (w, _) in windows() {
                 out.push(format!("Open window: {}", w.label()));
             }
-            out.push(format!("Up to {} variants run at the same time on this computer", at_once()));
+            out.push(format!("Up to {} variants run at the same time on this computer. MCP server {}", at_once(), crate::VERSION));
             Ok(json!({"text": out.join("\n")}))
         }
         "new" => {

@@ -94,7 +94,7 @@ def main():
         requests.put(None)
 
     threading.Thread(target=read, daemon=True).start()
-    reply({"ready": True, "version": bpy.app.version_string, "studioPort": bridge.server.port if bridge else None, "instance": options["instance"], "tmp": tools.TMP, "recover": recover})
+    reply({"ready": True, "version": bpy.app.version_string, "addon": tools.addon_version(), "studioPort": bridge.server.port if bridge else None, "instance": options["instance"], "tmp": tools.TMP, "recover": recover})
 
     last = 0.0
     while True:

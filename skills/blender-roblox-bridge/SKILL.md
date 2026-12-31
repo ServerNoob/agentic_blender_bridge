@@ -1,6 +1,6 @@
 ---
 name: blender-roblox-bridge
-description: "Builds and edits 3D models in Blender for Roblox, previews them live in Roblox Studio, checks they are Roblox-ready, and uploads or re-versions them as Roblox assets through BlenderBridge. Use when making, fixing, texturing, rigging, optimizing, previewing or uploading any mesh, prop, map piece or rigged model for Roblox with the Blender and Roblox Studio MCPs, or from a reference picture."
+description: "Builds and edits 3D models in Blender for Roblox, previews them live in Roblox Studio, checks they are Roblox-ready, and uploads or re-versions them as Roblox assets through BlenderBridge. Also renders icons of them. Use when making, fixing, texturing, rigging, optimizing, previewing or uploading any mesh, prop, map piece or rigged model for Roblox with the Blender and Roblox Studio MCPs, or from a reference picture."
 ---
 
 # Blender to Roblox with BlenderBridge
@@ -16,7 +16,7 @@ If a part is missing or fails, read [setup.md](setup.md). Before any upload, rea
 2. **Block out** everything in one `run` with the `bl` helpers, and pass `look`. Fix the largest error first: silhouette, then details.
 3. **With a reference picture** (saved to a file, plain or transparent background), write the script with numbers from `P` and let `tune` find them. Give a front and a side view if you can. `tune` only sees outlines, so place inner details yourself.
 4. **Finish** in this order: `bl.join`, `bl.trim`, `bl.smooth`, `bl.pivot`, `bl.bake`, then `check` until it's clean or you can say why something is deliberate.
-5. **Save** with `session save`, then preview in Studio.
+5. **Save** with `session save`, then preview in Studio. If the file is meant for someone else, `export` a .glb, or tell the user first: a .blend or .fbx can hold full paths, and with them their user name.
 
 In the user's window, change only what they asked for. If a tool says they changed or didn't save something, ask before passing `overwrite`.
 
@@ -40,6 +40,12 @@ When `check` says a model would look much the same with fewer, run `bl.trim`, th
 - **Object names become asset names**, without trailing numbers.
 - **Materials:** Principled BSDF. Roblox can't use procedural textures or Bump until `bl.bake` turns them into images. A flat color needs no texture. Texture size: 256 px for about 2 studs, 512 for 4, 1024 for 8.
 - **Rigs:** an Armature modifier arrives skinned and its actions become animations. Apply bone scale and rotation, use at most 4 bones per vertex, don't weight the root bone, and trim before rigging.
+
+## Icons
+
+Run the script that comes with this skill: `run` with `file` = the full path of `icon.py`, next to this file, and `params = {"objects": ["Crate"], "path": "<full path>.png", "size": 256}`. It frames the objects on a transparent background and leaves the scene alone. `view` changes the side: `[0, -1, 0]` is the front. Then look at the picture at the size players will see it, and pick a simpler view if the shape doesn't read.
+
+If you render with `bpy` yourself, first set every `use_stamp_...` of `scene.render` to False. Otherwise the PNG holds the full path of the .blend.
 
 ## Preview in Studio
 

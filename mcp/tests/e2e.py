@@ -299,7 +299,63 @@ for name,mat,want in (('Lamp',glass,24),('Solid',None,12)):
     o=bl.join(name,bl.box(name,(2,2,2),mat=mat),bl.box(name+'In',(1,1,1),(0,0,0.5),mat=bl.material('Red'))); bl.trim(o); assert n(o)==want,(name,n(o))
 bpy.ops.mesh.primitive_grid_add(x_subdivisions=20,y_subdivisions=20); g=bpy.context.object; bl.trim(g,tolerance=0); assert n(g)==2
 """)
+    # -- A sign just in front of a wall hides little of it: from the side you see behind it
+    m.ok("run", code="""
+wall=bl.box('Wall',(34.43,0.5,8.58),mat=bl.material('Brick')); bl.cut(wall,*[bl.box('Window',(w,2,h),(x,0,z)) for w,h,x,z in ((2.37,3.01,3.92,-0.1),(3.6,2.52,8.02,1.5),(1.86,3.93,15.01,-0.1))])
+front=lambda o: sum(p.area for p in o.data.polygons if p.normal.y<-0.99 and abs((o.matrix_world @ p.center).y+0.25)<0.001)
+was=front(wall)
+shop=bl.join('Shop',wall,bl.box('Sign',(4.16,0.15,2.51),(5.92,-0.355,1.15),mat=bl.material('Paint')),bl.box('Base',(34.83,0.9,0.8)))
+bl.trim(shop); assert front(shop)>was-0.01, ('trim took visible wall', was, front(shop))
+""")
     m.bad("run", "is rigged", code="o=bl.sphere('Arm',1); o.vertex_groups.new(name='Bone'); bl.trim(o)")
+
+
+def checks(m):
+    """What check says is true, and it says when it left something out"""
+    # -- The nearest corner may be on the other part; the way to move is still this part's
+    m.ok("run", code="bl.box('Ground',(20,20,1),(0,0,-1)); bl.box('Post',(1,1,3)); bl.box('Plate',(6,6,0.3),(0,0,5))")
+    text = m.ok("check", "Floating: Plate", "move it (")
+    move = text.split("move it (")[1].split(")")[0]
+    m.ok("run", code=f"bpy.data.objects['Plate'].location+=Vector(({move}))")
+    m.ok("check", "no problems found")
+    # -- Many pieces
+    m.ok("session", action="new", session="many")
+    grid = "first=bl.box('Tile',(1,1,1),mat=bl.material('Stone'))\nfor i in range(1,{n}):\n    c=first.copy(); c.location=(i%30,i//30,0.5); bpy.context.scene.collection.objects.link(c)\n"
+    m.ok("run", session="many", code=grid.format(n=900) + "bl.box('Lamp',(1,1,1),(3,3,4),mat='Stone'); bl.box('Rug',(0.5,0.5,1),(5,5,0),mat=bl.material('Red'))", check=False)
+    t = time.time()
+    m.ok("check", "Floating: Lamp", "Rug have faces in the same plane", session="many")
+    assert time.time() - t < 20, "check is slow"
+    m.ok("session", action="undo", session="many")
+    m.ok("run", session="many", code=grid.format(n=900), check=False)
+    text = m.ok("run", session="many", code="bl.box('A',(1,1,1),(2,2,1),mat='Stone'); bl.box('B',(1,1,1),(9,9,1),mat='Stone')")
+    assert "Floating" not in text, "these stand on what was there before: " + text
+    text = m.ok("run", "NOT CHECKED: floating parts and flicker", session="many", code="for i in range(5200): c=bpy.data.objects['Tile'].copy(); c.location=(i%70,i//70,9); bpy.context.scene.collection.objects.link(c)")
+    m.ok("check", "NOT CHECKED: floating parts and flicker", session="many")
+
+
+def pictures(m):
+    """No picture holds the path of the .blend, which has the user's name in it"""
+    def clean(path):
+        data = open(path, "rb").read()
+        assert data[:4] == b"\x89PNG" and b"tEXt" not in data and b"secret" not in data, path
+    m.ok("run", code="bl.box('Crate',(2,2,2),mat=bl.material('Wood','#7a4a25')); bl.rod('Flag',(0,0,2),(0,0,5),0.1,mat='Wood')")
+    m.ok("session", action="save", path=os.path.join(TMP, "secret name", "crate.blend"))
+    for shading in ("material", "clay"):
+        m.ok("look", size=64, views=["front"], shading=shading)
+        assert b"tEXt" not in m.pics[0] and b"secret" not in m.pics[0]
+        tile = m.ok("run", code="import bmcp_tools, os; print(os.path.join(bmcp_tools.TMP,'tile.png'))").splitlines()[0]
+        clean(tile)
+    # -- The icon script of the skill, as an agent runs it
+    script = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "skills", "blender-roblox-bridge", "icon.py")
+    for size, view in ((256, [0.75, -1, 0.6]), (48, [0, -1, 0])):
+        path = os.path.join(TMP, "icons", f"{size}.png")
+        m.ok("run", "Wrote", file=script, params={"objects": ["Crate", "Flag"], "path": path, "size": size, "view": view})
+        clean(path)
+        m.ok("run", f"{size} True True", code=f"""
+im=bpy.data.images.load({path!r}); a=np.array(im.pixels).reshape(im.size[1],im.size[0],4)[...,3]; bpy.data.images.remove(im)
+y,x=np.nonzero(a>0.5); n=len(a)
+print(n, bool(a[0,0]==a[-1,-1]==0), bool(min(y.min(),n-1-y.max())<=n*0.08 and min(x.min(),n-1-x.max(),y.min(),n-1-y.max())>=1))""")
+    m.ok("run", "1 0 0", code="print(len(bpy.data.scenes),len(bpy.data.cameras),len(bpy.data.lights))")
 
 
 def chats(m):
@@ -309,11 +365,12 @@ def chats(m):
     env, _ = with_addon()
     kart, farm = (Client(d, env) for d in (os.path.join(TMP, "kart"), os.path.join(TMP, "farm")) if not os.makedirs(d))
     try:
+        version = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "addon", "blender_manifest.toml")).read().split('\nversion = "')[1].split('"')[0]
         first = [c.ok("run", "To preview this in Studio: connect { instance = ", code=f"bl.box('{n}',(1,1,1))") for c, n in ((kart, "Kart"), (farm, "Barn"))]
         ids = [t.split('instance = "')[1].split('"')[0] for t in first]
         assert ids[0] != ids[1] and all(i.endswith("-main") for i in ids), ids
         assert "To preview" not in kart.ok("inspect", "Kart"), "once is enough"
-        assert "Barn" not in kart.ok("session", ids[0], action="list") + kart.ok("inspect")
+        assert "Barn" not in kart.ok("session", ids[0], f"add-on {version}", "MCP server " + kart.info["result"]["serverInfo"]["version"], action="list") + kart.ok("inspect")
         seen = {}
         for port in [p for base in (51580, 28580, 38580) for p in range(base, base + 8)]:
             try:
@@ -544,7 +601,7 @@ def window(m):
     m.bad("inspect", "No open Blender window found", session="user:" + str(others[-1].pid))
 
 
-GROUPS = {f.__name__: f for f in (basics, cancel, crash, sessions, files, matching, two_views, finishing, triangles, chats, window)}
+GROUPS = {f.__name__: f for f in (basics, cancel, crash, sessions, files, matching, two_views, finishing, triangles, checks, pictures, chats, window)}
 failed = []
 for GROUP, test in GROUPS.items():
     if any(a in GROUPS for a in ARGS) and GROUP not in ARGS:

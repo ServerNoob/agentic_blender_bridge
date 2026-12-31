@@ -34,9 +34,10 @@ This installs the Blender MCP server (Mac and Windows) and the agent skill. It d
 |---|---|
 | `BlenderBridge.rbxmx` | Roblox Studio plugin (v2.4-agent) |
 | `blender_bridge.zip`, `addon/` | Blender add-on / extension (v1.6.0), and its source. Build it with `blender --command extension build --source-dir addon --output-filepath blender_bridge.zip` |
-| `programs/`, `mcp/` | The Blender MCP server: programs for Mac and Windows, and their source |
+| `programs/`, `mcp/` | The Blender MCP server (v1.3.0): programs for Mac and Windows, and their source |
 | `skills/blender-roblox-bridge/` | Optional: instructions an AI agent loads to use the bridge |
-| `.claude-plugin/` | Makes this repo a Claude plugin marketplace. Raise `version` in `plugin.json` with every release, or installed copies won't update |
+| `.claude-plugin/` | Makes this repo a Claude plugin marketplace |
+| `check_versions.py` | Checks the version numbers before a release, see [Releasing](#releasing) |
 | `THIRD_PARTY_NOTICES.md` | License of the PNG library bundled in the plugin |
 
 ## Requirements
@@ -219,6 +220,23 @@ bb.set_asset_id("Crate", "123456")             # make the next upload version th
 | Objects never appear or stay pending | Check the **Bridge** panel's material notes and Blender's system console, then click **Resync Everything** |
 | An upload created a new asset instead of a new version | The object had no `assetID` (unsaved .blend or a new object). Pass `assetIds`, or set the id with `bb.set_asset_id` |
 | Several Blenders open | The panel's **Connect** button lists them. Agents call `instances`, then `connect { instance = ... }` |
+
+---
+
+## Releasing
+
+Every part has its own version number. When a part's files change, raise its number everywhere it appears:
+
+| Part | Where its number is |
+|---|---|
+| Blender add-on | `addon/blender_manifest.toml`, `addon/__init__.py`, this README. Then build `blender_bridge.zip` again |
+| MCP server | `mcp/Cargo.toml`, `mcp/Cargo.lock`, this README. Then build the programs with `mcp/build.sh` |
+| Studio plugin | `VERSION` in `BlenderBridge.rbxmx`, this README |
+| Whole plugin | `.claude-plugin/plugin.json`, with every release, or installed copies won't update |
+
+Then run `python3 check_versions.py`. It fails when a part changed without a new number, when numbers differ, or when the zip or the Windows program is older than its source. A Mac program that is older gives a warning, because it can only be built on a Mac.
+
+To see which versions someone has: `blender-roblox-mcp doctor`, or `session list` for an agent, gives the MCP server and the add-on. `status` gives the Studio plugin.
 
 ---
 

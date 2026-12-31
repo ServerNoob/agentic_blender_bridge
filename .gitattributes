@@ -1,0 +1,2 @@
+# The Python in mcp goes into the programs as it is, so its line ends have to be the same everywhere
+mcp/** text eol=lf

@@ -24,7 +24,7 @@ The Claude plugin includes it. For other MCP clients, use the full path of the p
 { "mcpServers": { "blender-roblox": { "command": "/path/to/programs/blender-roblox-mcp" } } }
 ```
 
-On Windows the file is `blender-roblox-mcp.exe`. Run it with `doctor` to check that it finds and can use Blender. If a Mac refuses to open a copy you downloaded with a browser, run `xattr -d com.apple.quarantine blender-roblox-mcp`.
+On Windows the file is `blender-roblox-mcp.exe`. Run it with `doctor` to check that it finds and can use Blender, and to see its version and the add-on's. If a Mac refuses to open a copy you downloaded with a browser, run `xattr -d com.apple.quarantine blender-roblox-mcp`.
 
 | Environment variable | |
 |---|---|
@@ -65,4 +65,4 @@ python3 tests/e2e.py target/release/blender-roblox-mcp --online
 
 The group `window` tests an open window and opens one for a few seconds, with its own settings. Add `--addon ../blender_bridge.zip` to run it.
 
-`build.sh` makes the files in `programs` on a Mac. `src` is the server; `blender` is the Python that runs inside Blender and is built into the program.
+`build.sh` makes the files in `programs`: on a Mac the Mac one, and with mingw-w64 the Windows one too; in Git Bash on Windows only the Windows one. `src` is the server; `blender` is the Python that runs inside Blender and is built into the program.
